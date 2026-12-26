@@ -8,18 +8,33 @@ export const HTML_NS = "http://www.w3.org/1999/xhtml";
 export const SVG_NS = "http://www.w3.org/2000/svg";
 
 export const PANE_MIN_WIDTH = 290;
-export const PANE_MAX_WIDTH = 440;
+export const PANE_MAX_WIDTH = 1200;
 export const PANE_DEFAULT_WIDTH = 340;
-export const PANE_MAX_VIEWPORT_RATIO = 0.34;
+export const PANE_MAX_VIEWPORT_RATIO = 0.82;
+export const PANE_SPLIT_MAX_WIDTH = 1400;
+export const PANE_SPLIT_MAX_VIEWPORT_RATIO = 0.82;
 
-export function maxPaneWidth(winWidth?: number): number {
+export function maxPaneWidth(winWidth?: number, expanded = false, maxWidthOverride?: number): number {
+  if (typeof maxWidthOverride === "number" && Number.isFinite(maxWidthOverride) && maxWidthOverride > 0) {
+    return Math.max(PANE_MIN_WIDTH, Math.floor(maxWidthOverride));
+  }
+  const cap = expanded ? PANE_SPLIT_MAX_WIDTH : PANE_MAX_WIDTH;
+  const ratio = expanded ? PANE_SPLIT_MAX_VIEWPORT_RATIO : PANE_MAX_VIEWPORT_RATIO;
   return winWidth
-    ? Math.max(PANE_MIN_WIDTH, Math.min(PANE_MAX_WIDTH, Math.floor(winWidth * PANE_MAX_VIEWPORT_RATIO)))
-    : PANE_MAX_WIDTH;
+    ? Math.max(PANE_MIN_WIDTH, Math.min(cap, Math.floor(winWidth * ratio)))
+    : cap;
 }
 
-export function clampPaneWidth(width: number | undefined, winWidth?: number): number {
-  return Math.max(PANE_MIN_WIDTH, Math.min(maxPaneWidth(winWidth), Math.round(width || PANE_DEFAULT_WIDTH)));
+export function clampPaneWidth(
+  width: number | undefined,
+  winWidth?: number,
+  expanded = false,
+  maxWidthOverride?: number
+): number {
+  return Math.max(
+    PANE_MIN_WIDTH,
+    Math.min(maxPaneWidth(winWidth, expanded, maxWidthOverride), Math.round(width || PANE_DEFAULT_WIDTH))
+  );
 }
 
 export function createHtml<K extends keyof HTMLElementTagNameMap>(

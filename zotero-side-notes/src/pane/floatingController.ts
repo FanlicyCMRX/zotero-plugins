@@ -181,7 +181,7 @@ export function attachFloatingController(win: any, opts: FloatingControllerOptio
     const s = getState();
     if (s.visible && !s.collapsed && s.floating && !s.alwaysOnTop &&
         !(ev.target as Element)?.closest?.(
-          "#zsn-left-pane, #zsn-edge-handle, #zsn-math-palette, #zsn-note-link-popover, .zsn-card-ctx-menu, .zsn-vtab-btn, [data-zsn-toolbar-btn]"
+          "#zsn-left-pane, #zsn-edge-handle, #zsn-math-palette, #zsn-image-studio, #zsn-image-studio-backdrop, #zsn-note-link-popover, .zsn-card-ctx-menu, .zsn-vtab-btn, [data-zsn-toolbar-btn]"
         )) opts.onAutoHide();
   }, true);
   cleanup.addListener(doc, "click", ev => {

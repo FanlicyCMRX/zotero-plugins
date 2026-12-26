@@ -124,14 +124,79 @@ export interface ToastOptions {
   durationMs?: number;
 }
 
+export type PaneId = "A" | "B";
+export type SplitMode = "single" | "browser" | "dual";
+export type SplitOrientation = "horizontal" | "vertical";
+export type NoteLinkDirection = "both" | "AtoB" | "BtoA";
+
+export interface NoteAnchor {
+  v: 1;
+  /** Normalized selected excerpt (up to ~60 chars) */
+  q: string;
+  /** Context prefix before excerpt (~24 chars) */
+  pre?: string;
+  /** Context suffix after excerpt (~24 chars) */
+  suf?: string;
+  /** Normalized full selection length */
+  n?: number;
+  /** Approximate character offset in normalized note text */
+  p?: number;
+  /** Shared link group ID for multi-segment / bidirectional links */
+  id?: string;
+}
+
+export interface ParsedNoteLink {
+  href: string;
+  itemKey: string;
+  groupID: number | null;
+  anchor: NoteAnchor;
+}
+
+export interface NoteSelectionSnapshot {
+  pane: PaneId;
+  noteKey: StableItemKey;
+  generation: number;
+  text: string;
+  rawText: string;
+  from: number | null;
+  to: number | null;
+  range?: Range;
+  anchor: NoteAnchor;
+  viewportRect: SelectionViewportRect;
+  timestamp: number;
+}
+
+export interface NoteLinkClickEvent {
+  parsed: ParsedNoteLink;
+  viewportRect: SelectionViewportRect;
+  directJump: boolean;
+  linkEl?: Element;
+}
+
+export interface PopoverAction {
+  id: string;
+  label: string;
+  title?: string;
+  variant?: "primary" | "default" | "danger";
+  icon?: "link" | "bidirectional" | "jump" | "unlink";
+  onClick: () => Promise<void> | void;
+}
+
 export interface PaneViewCallbacks {
   onToggleCollapse: () => void;
+  onToggleSplit?: () => void;
+  onCloseSplit?: () => void;
   onSelectNote: (noteStableKey: StableItemKey) => void;
+  onSelectSecondaryNote?: (noteStableKey: StableItemKey) => void;
+  onOpenSecondaryBrowser?: () => void;
+  onSetSplitRatio?: (ratio: number, commit: boolean) => void;
+  onActivatePane?: (pane: PaneId) => void;
   onCreateChildNote: () => void;
   onCreateStandaloneNote: () => void;
   onDeleteNote: (noteStableKey: StableItemKey) => void;
   onTogglePinMode: () => void;
   onInsertMath: (anchorRect?: DOMRect | null) => void;
+  onInsertCode?: (anchorRect?: DOMRect | null) => void;
   onCaptureSelection: () => void;
   onSelectBetterNotesMain: () => void;
   onRefreshNotes: () => void;
@@ -160,17 +225,27 @@ export interface PaneViewState {
   betterNotesMainKey: StableItemKey | null;
   expandedFolder: string | null;
   folderListHeight: number;
+  /** Dual-note split state (defaults to "single") */
+  splitMode?: SplitMode;
+  splitRatio?: number;
+  maxDockedWidth?: number;
+  activePaneId?: PaneId;
+  secondaryNoteStableKey?: StableItemKey | null;
+  secondaryNoteTitle?: string;
+  secondaryNoteEditable?: boolean;
 }
 
 export interface PaneViewHandle {
   /** Outer <vbox id="zsn-left-pane"> element */
   paneEl: HTMLElement;
-  /** Native <splitter id="zsn-left-splitter"> element */
+  /** Resize handle between pane and #tabs-deck */
   splitterEl: HTMLElement;
   /** Top header bar used as drag handle for detach / floating move */
   headerEl: HTMLElement;
-  /** Container div/vbox where <note-editor> is mounted */
+  /** Primary container div where Pane A <note-editor> is mounted */
   editorHostEl: HTMLElement;
+  /** Secondary container div where Pane B <note-editor> is mounted */
+  secondaryEditorHostEl?: HTMLElement;
   /** Toast notification container */
   toastHostEl: HTMLElement;
   updateState: (state: PaneViewState) => void;
@@ -223,6 +298,7 @@ export interface PdfLinkTarget {
 
 export interface NoteLinkPopoverHandle {
   show: (rect: SelectionViewportRect, target: PdfLinkTarget, onLink: () => Promise<void>) => void;
+  showActions?: (rect: SelectionViewportRect, actions: PopoverAction[]) => void;
   hide: () => void;
   destroy: () => void;
 }
@@ -246,15 +322,161 @@ export interface MathEditSession {
   canChangeDisplayMode: boolean;
 }
 
+export interface CustomCodeGrammar {
+  id: string;
+  name: string;
+  aliases?: string[];
+  caseInsensitive?: boolean;
+  keywords?: string[];
+  types?: string[];
+  builtins?: string[];
+  literals?: string[];
+  lineComment?: string;
+  blockComment?: [string, string];
+  strings?: string[];
+  completions?: string[];
+  rules?: Array<{ scope: string; pattern: string }>;
+}
+
+export interface CodeLanguageOption {
+  id: string;
+  name: string;
+  aliases: string[];
+  custom?: boolean;
+}
+
+export interface CodeCompletionItem {
+  label: string;
+  insertText?: string;
+  kind: "keyword" | "type" | "builtin" | "snippet" | "identifier";
+  detail?: string;
+}
+
+export interface CodeEditSession {
+  token: string;
+  noteKey: StableItemKey;
+  code: string;
+  language: string;
+}
+
+export interface CodePaletteCallbacks {
+  onInsertCode: (code: string, language: string) => Promise<boolean>;
+  onReplaceCode?: (token: string, code: string, language: string) => Promise<boolean>;
+  onCancelEdit?: (token: string) => void;
+}
+
+export interface CodePaletteHandle {
+  toggle: (anchorRect?: DOMRect | null) => void;
+  open: (anchorRect?: DOMRect | null, initialLanguage?: string) => void;
+  openEdit: (session: CodeEditSession, anchorRect?: DOMRect | null) => void;
+  close: () => void;
+  isOpen: () => boolean;
+  syncConfig: (opts: { defaultLanguage?: string; autocomplete?: boolean }) => void;
+  destroy: () => void;
+}
+
+export interface ImageEditSession {
+  token: string;
+  noteKey: StableItemKey;
+  bytes: Uint8Array;
+  mime: string;
+}
+
+export type ImageShapeKind =
+  | "line"
+  | "arrow"
+  | "double-arrow"
+  | "elbow-arrow"
+  | "rect"
+  | "round-rect"
+  | "ellipse"
+  | "triangle"
+  | "diamond"
+  | "highlight"
+  | "callout"
+  | "brace-left"
+  | "brace-right"
+  | "block-arrow"
+  | "freehand";
+
+export type ImageDashStyle = "solid" | "dashed" | "dotted";
+
+export interface ImageObjectStyle {
+  stroke: string;
+  fill: string | null;
+  strokeWidth: number;
+  dash: ImageDashStyle;
+  opacity: number;
+  fontSize?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textColor?: string;
+}
+
+export interface ImageSceneObjectBase {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotation: number;
+  style: ImageObjectStyle;
+}
+
+export interface ImageShapeObject extends ImageSceneObjectBase {
+  kind: "shape";
+  shape: ImageShapeKind;
+  /** For line/arrow/elbow-arrow: endpoints in scene coords; for freehand: simplified polyline */
+  points?: Array<{ x: number; y: number }>;
+}
+
+export interface ImageTextObject extends ImageSceneObjectBase {
+  kind: "text";
+  text: string;
+}
+
+export interface ImageFormulaObject extends ImageSceneObjectBase {
+  kind: "formula";
+  latex: string;
+}
+
+export type ImageSceneObject = ImageShapeObject | ImageTextObject | ImageFormulaObject;
+
+export interface ImageScene {
+  version: 1;
+  width: number;
+  height: number;
+  originalMime: string;
+  objects: ImageSceneObject[];
+}
+
+export interface ImageStudioCallbacks {
+  onCommit: (token: string, pngBytes: Uint8Array) => Promise<boolean>;
+  onCancel: (token: string) => void;
+}
+
+export interface ImageStudioHandle {
+  open: (session: ImageEditSession, anchorRect?: DOMRect | null) => Promise<void>;
+  close: () => void;
+  isOpen: () => boolean;
+  destroy: () => void;
+}
+
 export interface EditorMountOptions {
   doc: Document;
   hostEl: HTMLElement;
   noteItem: any;
   tabID: string;
   readOnly?: boolean;
+  paneId?: PaneId;
   onNoteSelectionChange?: (selectedText: string | null, options?: NoteSelectionOptions) => void;
   onOpenMathPalette?: (anchorRect?: DOMRect | null) => void;
   onEditMathFormula?: (session: MathEditSession, anchorRect?: DOMRect | null) => void;
+  onOpenCodePalette?: (anchorRect?: DOMRect | null) => void;
+  onEditCodeBlock?: (session: CodeEditSession, anchorRect?: DOMRect | null) => void;
+  onEditImage?: (session: ImageEditSession, anchorRect?: DOMRect | null) => void;
+  onClickNoteLink?: (event: NoteLinkClickEvent) => void;
+  onFocusPane?: () => void;
 }
 
 export interface MathSymbolItem {
@@ -329,11 +551,51 @@ export interface EditorBridgeHandle {
     displayMode: boolean
   ) => Promise<InsertResult>;
   cancelMathEdit: (token?: string) => void;
+  insertCodeBlock: (
+    code: string,
+    language: string,
+    targetStableKey?: StableItemKey
+  ) => Promise<InsertResult>;
+  replaceCodeBlock: (
+    token: string,
+    code: string,
+    language: string
+  ) => Promise<InsertResult>;
+  cancelCodeEdit: (token?: string) => void;
+  replaceImage: (
+    token: string,
+    pngBytes: Uint8Array
+  ) => Promise<InsertResult>;
+  cancelImageEdit: (token?: string) => void;
   linkSelectionToPdf: (
     selectedText: string,
     annotation: PdfLinkAnnotation,
     targetStableKey?: StableItemKey
   ) => Promise<InsertResult>;
+  captureSelectionSnapshot: (
+    pane: PaneId,
+    viewportRect: SelectionViewportRect,
+    fallbackText?: string,
+    fallbackRawText?: string
+  ) => NoteSelectionSnapshot | null;
+  applyNoteLink: (
+    snapshot: NoteSelectionSnapshot,
+    href: string
+  ) => Promise<InsertResult>;
+  unlinkNoteLink: (
+    href: string,
+    linkEl?: Element
+  ) => Promise<InsertResult>;
+  revealAnchor: (
+    anchor: NoteAnchor,
+    signal?: AbortSignal
+  ) => Promise<boolean>;
+  setStagedHighlight: (snapshot: NoteSelectionSnapshot | null) => void;
+  whenReady: (
+    expectedKey?: StableItemKey,
+    signal?: AbortSignal
+  ) => Promise<boolean>;
+  getGeneration: () => number;
   saveSync: () => void;
   focus: () => Promise<void>;
   unmount: () => void;

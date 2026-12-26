@@ -16,6 +16,7 @@ import {
   MATH_STRUCTURE_CATEGORIES,
   MATH_SYMBOL_GROUPS,
 } from "./mathCatalog";
+import { createInteractiveMathPreview } from "./mathPreview";
 
 const PALETTE_ID = "zsn-math-palette";
 
@@ -150,7 +151,14 @@ export function createMathPalette(
   insertBtn.title = "确认并写入当前笔记光标处 (Ctrl+Enter)";
 
   footer.append(nativeBtn, clearBtn, insertBtn);
-  composerWrap.append(editorBox, footer);
+  const mathPreview = createInteractiveMathPreview({
+    doc,
+    win,
+    composer,
+    getDisplayMode: () => displayMode,
+  });
+  cleanup.add(mathPreview.destroy);
+  composerWrap.append(mathPreview.el, editorBox, footer);
 
   palette.append(header, symbolSection, structSection, composerWrap);
   (doc.body || doc.documentElement).appendChild(palette);
@@ -179,12 +187,14 @@ export function createMathPalette(
     blockSeg.classList.toggle("zsn-active", displayMode);
     delimiterPill.textContent = displayMode ? "$$ 块级居中 $$" : "$ 行内公式 $";
     delimiterPill.classList.toggle("zsn-is-block", displayMode);
+    mathPreview.update();
   };
 
   const exitEditMode = (notifyCancel: boolean) => {
     if (!editSession) return;
     const prevToken = editSession.token;
     editSession = null;
+    mathPreview.closeInlineEditor(false);
     composer.value = savedInsertDraft;
     displayMode = savedInsertDisplayMode;
     syncModeUI();
@@ -192,6 +202,7 @@ export function createMathPalette(
   };
 
   const applyTemplateToComposer = (template: string, preferDisplay?: boolean) => {
+    if (mathPreview.applyTemplate(template)) return;
     if (preferDisplay && !editSession && !displayMode && !composer.value.trim()) {
       displayMode = true;
       syncModeUI();
@@ -206,6 +217,7 @@ export function createMathPalette(
     } catch {
       // Ignore selection range errors on detached inputs
     }
+    mathPreview.update();
   };
 
   const renderSymbols = () => {
@@ -316,6 +328,7 @@ export function createMathPalette(
         // Only clear if the user did not continue editing the draft while awaiting insertion.
         if (ok && composer.value === submittedText) {
           composer.value = "";
+          mathPreview.update();
         }
       }
     } finally {
@@ -383,6 +396,7 @@ export function createMathPalette(
   };
 
   const close = () => {
+    mathPreview.closeInlineEditor(false);
     if (editSession) exitEditMode(true);
     openState = false;
     dragging = false;
@@ -407,7 +421,9 @@ export function createMathPalette(
 
   cleanup.addListener(clearBtn, "mousedown", (e) => e.preventDefault());
   cleanup.addListener(clearBtn, "click", () => {
+    mathPreview.closeInlineEditor(false);
     composer.value = "";
+    mathPreview.update();
     composer.focus();
   });
   cleanup.addListener(nativeBtn, "mousedown", (e) => e.preventDefault());
@@ -437,6 +453,12 @@ export function createMathPalette(
     if (!openState) return;
     const e = ev as KeyboardEvent;
     if (e.key === "Escape") {
+      if (mathPreview.isInlineEditing()) {
+        e.preventDefault();
+        e.stopPropagation();
+        mathPreview.closeInlineEditor(true);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       close();

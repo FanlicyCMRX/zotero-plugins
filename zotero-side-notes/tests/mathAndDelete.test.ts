@@ -1,3 +1,5 @@
+import { validateMathLatex, latexToInteractiveMathML, latexToMathML } from "../src/image/formula";
+import { createInteractiveMathPreview } from "../src/ui/mathPreview";
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -498,4 +500,177 @@ test("Backspace respects real content, selection, read-only, IME, modifiers and 
     }, mode === "src" ? f.src : f.root), false, mode);
     assert.ok(f.math.isConnected);
   }
+});
+
+const hamiltonian = String.raw`\left[-\frac{1}{2}\sum_{j=1}^{N}\nabla_j^2+V(\mathbf{r}_1,\ldots,\mathbf{r}_N)\right]\Psi`;
+
+test("math syntax diagnostics distinguish grouping, scripts and missing arguments", () => {
+  for (const raw of [" ", hamiltonian + "=i\\hbar\\frac{\\partial\\Psi}{\\partial t}", "\\{x\\}", "\\frac12", "\\frac{}{}"]) {
+    assert.deepEqual(validateMathLatex(raw), { ok: true }, raw);
+  }
+  for (const [raw, warning] of [
+    ["x_{i", "缺少右花括号 }"], ["x}", "多余的右花括号 }"],
+    ["\\left(x", "\\left 与 \\right 未配对"], ["x\\right)", "\\left 与 \\right 未配对"],
+    ["\\begin{cases}a", "环境 \\begin{cases} 未闭合"],
+    ["\\begin{cases}a\\end{matrix}", "环境 \\end{matrix} 不匹配"],
+    ["x^ ", "上下标缺少参数"], ["{x_}", "上下标缺少参数"],
+    ["\\frac{a}", "分式缺少参数"], ["\\dfrac", "分式缺少参数"],
+    ["\\tfrac{a_{b}}", "分式缺少参数"], ["\\binom n", "分式缺少参数"],
+  ]) {
+    assert.deepEqual(validateMathLatex(raw), { ok: false, warning }, raw);
+    assert.equal(latexToInteractiveMathML(raw).warning, warning);
+  }
+});
+
+test("interactive MathML maps raw UTF-16 offsets and preserves clean export markup", () => {
+  for (const prefix of ["", " $ ", "  $$ 𝛹+"]) {
+    const raw = prefix + hamiltonian + (prefix.includes("$$") ? " $$ " : prefix ? " $ " : "");
+    const { mathml, ok } = latexToInteractiveMathML(raw, false);
+    assert.ok(ok);
+    assert.match(mathml, /display="inline" displaystyle="false"/);
+    function check(tag: string, source: string, glyph?: string) {
+      const a = raw.indexOf(source), b = a + source.length;
+      let expected = "<" + tag + ' data-zsn-start="' + a + '" data-zsn-end="' + b + '"';
+      if (source.startsWith("{")) expected += ' data-zsn-inner-start="' + (a + 1) + '" data-zsn-inner-end="' + (b - 1) + '"';
+      if (glyph) expected += ' data-zsn-leaf="1">' + glyph;
+      assert.ok(mathml.includes(expected), expected);
+    }
+    check("mfrac", "\\frac{1}{2}");
+    for (const group of ["{1}", "{2}", "{j=1}", "{N}", "{r}"]) check("mrow", group);
+    check("munderover", "\\sum_{j=1}^{N}");
+    check("msubsup", "\\nabla_j^2");
+    check("mo", "\\nabla", "∇");
+    check("mo", "\\ldots", "…");
+    check("mi", "\\Psi", "Ψ");
+    assert.doesNotMatch(latexToMathML(raw), /data-zsn-/);
+  }
+});
+
+// Minimal DOM for the delegated preview events. Read the actual emitted tag
+// hierarchy so expansion and rerendering exercise the parser's source spans.
+function previewFixture() {
+  class Part extends EventTarget {
+    children: Part[] = [];
+    parentElement: Part | null = null;
+    attrs = new Map<string, string>();
+    className = "";
+    classes = new Set<string>();
+    classList = {
+      add: (s: string) => this.classes.add(s),
+      remove: (s: string) => this.classes.delete(s),
+      toggle: (s: string, on: boolean) => on ? this.classes.add(s) : this.classes.delete(s),
+    };
+    selectionStart = 0;
+    selectionEnd = 0;
+    value = "";
+    constructor(public localName: string) { super(); }
+    set textContent(_: string) { this.children = []; }
+    setAttribute(k: string, v: string) { this.attrs.set(k, v); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    hasAttribute(k: string) { return this.attrs.has(k); }
+    appendChild(node: Part) { this.children.push(node); node.parentElement = this; return node; }
+    remove() { this.parentElement = null; }
+    contains(node: Part): boolean { return node === this || !!node.parentElement && this.contains(node.parentElement); }
+    matches(s: string) {
+      if (s.startsWith(".")) return this.className.split(" ").includes(s.slice(1)) || this.classes.has(s.slice(1));
+      const attr = /^\[([\w-]+)(?:="(.*?)")?\]$/.exec(s);
+      return attr ? this.attrs.has(attr[1]) && (!attr[2] || this.attrs.get(attr[1]) === attr[2]) : s === this.localName;
+    }
+    closest(s: string): Part | null { return this.matches(s) ? this : this.parentElement?.closest(s) ?? null; }
+    querySelectorAll(s: string): Part[] {
+      return this.children.flatMap(c => [...(c.matches(s) ? [c] : []), ...c.querySelectorAll(s)]);
+    }
+    focus() { doc.activeElement = this; }
+    setSelectionRange(a: number, b: number) { this.selectionStart = a; this.selectionEnd = b; }
+    select() { this.setSelectionRange(0, this.value.length); }
+    fire(type: string, target = this, props = {}) {
+      const event = Object.assign(new Event(type, { cancelable: true }), props);
+      Object.defineProperty(event, "target", { value: target });
+      this.dispatchEvent(event);
+      return event.defaultPrevented;
+    }
+  }
+  class DOMParser {
+    parseFromString(xml: string, mime: string) {
+      assert.equal(mime, "application/xml");
+      const root = new Part("document");
+      let node = root;
+      for (const [tag, close, name] of xml.matchAll(/<(\/?)(\w+)[^>]*>/g)) {
+        if (close) {
+          assert.equal(node.localName, name);
+          node = node.parentElement!;
+        } else {
+          const child = node.appendChild(new Part(name));
+          for (const [, k, v] of tag.matchAll(/([\w-]+)="([^"]*)"/g)) child.setAttribute(k, v);
+          if (!tag.endsWith("/>")) node = child;
+        }
+      }
+      assert.equal(node, root);
+      return { documentElement: root.children[0] };
+    }
+  }
+  const composer = new Part("textarea");
+  composer.value = "\\frac{x+y}{2}";
+  const doc = {
+    activeElement: composer, createElementNS: (_: string, name: string) => new Part(name),
+    importNode: (node: Part) => node,
+  };
+  const changes: string[] = [];
+  const preview = createInteractiveMathPreview({
+    doc: doc as any, win: { DOMParser }, composer: composer as any,
+    onComposerChange: () => changes.push(composer.value),
+  });
+  const find = (s: string) => (preview.el as unknown as Part).querySelectorAll(s)[0];
+  const input = find("input"), stage = find(".zsn-mp-preview-stage");
+  function type(value: string) { input.value = value; input.fire("input"); }
+  return { preview, composer, changes, doc, find, input, stage, type };
+}
+
+test("inline edits splice live, expand after rerender, preserve braces on delete and revert on Escape", () => {
+  const { preview, composer, changes, doc, find, input, stage, type } = previewFixture();
+  assert.equal(preview.applyTemplate("z"), false);
+  stage.fire("mouseover", find("mi"));
+  assert.equal(find("mi").getAttribute("title"), "x");
+  stage.fire("click", find("mi"));
+  assert.equal(doc.activeElement, input);
+  assert.equal(input.value, "x");
+  type("ab");
+  type("abc");
+  assert.equal(composer.value, "\\frac{abc+y}{2}");
+  assert.deepEqual([composer.selectionStart, composer.selectionEnd], [6, 9]);
+  input.select();
+  assert.ok(preview.applyTemplate("\\sqrt{$1}"));
+  assert.equal(composer.value, "\\frac{\\sqrt{abc}+y}{2}");
+  assert.equal(find(".zsn-mp-node-active").localName, "msqrt");
+  find("button").fire("click");
+  assert.equal(input.value, "\\sqrt{abc}+y");
+  assert.ok(input.fire("keydown", input, { key: "Escape" }));
+  assert.equal(composer.value, "\\frac{x+y}{2}");
+  assert.equal(doc.activeElement, composer);
+  stage.fire("dblclick", find("mi"));
+  assert.equal(input.value, "x+y");
+  find(".zsn-danger").fire("click");
+  assert.equal(composer.value, "\\frac{}{2}");
+  assert.equal(changes.at(-1), composer.value);
+  assert.equal(preview.isInlineEditing(), false);
+  preview.destroy();
+  stage.fire("click", find("mn"));
+  assert.equal(preview.isInlineEditing(), false);
+});
+
+test("preview follows caret, navigates leaves and appends in the empty area", () => {
+  const { composer, input, stage, type, find, preview } = previewFixture();
+  composer.setSelectionRange(11, 11);
+  composer.fire("keyup");
+  assert.equal(find(".zsn-mp-node-active").localName, "mn");
+  stage.fire("click", find("mi"));
+  input.fire("keydown", input, { key: "Tab" });
+  assert.equal(input.value, "+");
+  input.fire("keydown", input, { key: "Tab", shiftKey: true });
+  assert.equal(input.value, "x");
+  input.fire("keydown", input, { key: "Enter" });
+  stage.fire("click");
+  type("+1");
+  assert.equal(composer.value, "\\frac{x+y}{2}+1");
+  preview.destroy();
 });

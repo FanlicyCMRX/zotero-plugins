@@ -109,6 +109,32 @@ test("guard repairs on mount and direct changes, ignores reentry and cancels on 
   assert.equal(d.splitter.nextSibling?.name, "late");
 });
 
+test("protected Ethereal Style vertical rail is never detached/moved; pane moves instead", () => {
+  const d = dock();
+  const rail = Object.assign(new d.Sibling("style-rail"), {
+    nodeType: 1,
+    id: "tab-bar-container",
+    classList: { contains: (c: string) => c === "v-tab-container" },
+  });
+  d.anchor.before(rail);
+  assert.equal(repairDockOrder(...d.args), 1);
+  assert.deepEqual(d.order(), ["style-rail", "pane", "splitter", "deck"]);
+  // Ethereal Style's sidebar must NEVER be detached/re-inserted (moves === 0)!
+  assert.equal(rail.moves, 0);
+  assert.equal(d.pane.moves, 1);
+});
+
+test("empty pane without live editor moves itself rather than detaching late siblings", () => {
+  const d = dock();
+  (d.pane as any).querySelector = () => null;
+  const sibling = new d.Sibling("late-node");
+  d.anchor.before(sibling);
+  assert.equal(repairDockOrder(...d.args), 1);
+  assert.deepEqual(d.order(), ["late-node", "pane", "splitter", "deck"]);
+  assert.equal(sibling.moves, 0);
+  assert.equal(d.pane.moves, 1);
+});
+
 test("startup fallback defers work and allows cancellation without animation frames", async () => {
   const calls: string[] = [];
   const cancel = deferUntilFrame({}, () => calls.push("cancelled"));

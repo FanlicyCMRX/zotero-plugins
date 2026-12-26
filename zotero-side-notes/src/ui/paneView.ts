@@ -11,10 +11,13 @@ import type {
   PaneViewCallbacks,
   PaneViewHandle,
   PaneViewState,
+  SplitMode,
+  SplitOrientation,
   ToastOptions,
 } from "../types";
 import { CleanupManager } from "../lifecycle/cleanupManager";
 import { createBrandLogoSvg } from "./logo";
+import { createNoteBrowser } from "./noteBrowser";
 import { clampPaneWidth, createHtml, createSvgIcon, HTML_NS, PANE_DEFAULT_WIDTH, SVG_NS } from "../utils";
 
 const INITIAL_RENDER_LIMIT = 160;
@@ -215,15 +218,13 @@ export function createPaneView(
   paneEl.style.width = `${PANE_DEFAULT_WIDTH}px`;
   paneEl.style.flexBasis = `${PANE_DEFAULT_WIDTH}px`;
 
-  // 2. Native XUL horizontal splitter
-  const splitterEl = createXul(doc, "splitter");
+  // 2. Inert HTML horizontal resize handle (avoids Gecko XUL <splitter collapse="before">
+  //    accidentally collapsing Ethereal Style's preceding vertical sidebar when pane is hidden/floating)
+  const splitterEl = createHtml(doc, "div", "zsn-left-splitter");
   splitterEl.id = "zsn-left-splitter";
-  splitterEl.setAttribute("orient", "horizontal");
-  splitterEl.setAttribute("resizebefore", "closest");
-  splitterEl.setAttribute("resizeafter", "closest");
-  splitterEl.setAttribute("collapse", "before");
+  splitterEl.setAttribute("role", "separator");
+  splitterEl.setAttribute("aria-orientation", "vertical");
   splitterEl.setAttribute("hidden", "true");
-  splitterEl.appendChild(createXul(doc, "grippy"));
 
   // 3. Minimalist Header Toolbar: [Logo] [Note Title / Notes List Toggle] [+] [⋯] [«]
   const header = createHtml(doc, "div", "zsn-header");
@@ -286,8 +287,10 @@ export function createPaneView(
   alwaysOnTopMenuItem.btn.hidden = true;
   const pinMenuItem = makeMenuItem("固定当前笔记（跨论文保持）");
   const mathMenuItem = makeMenuItem("插入公式", "Alt+M");
+  const codeMenuItem = makeMenuItem("插入代码块", "Alt+K");
   const captureMenuItem = makeMenuItem("写入右侧选中文本", "Ctrl+Shift+I");
   const refreshMenuItem = makeMenuItem("刷新笔记列表");
+  const collapseMenuItem = makeMenuItem("收起伴读笔记栏", "Alt+Shift+N");
 
   moreMenu.append(
     bnMenuItem.btn,
@@ -295,18 +298,37 @@ export function createPaneView(
     alwaysOnTopMenuItem.btn,
     pinMenuItem.btn,
     mathMenuItem.btn,
+    codeMenuItem.btn,
     captureMenuItem.btn,
-    refreshMenuItem.btn
+    refreshMenuItem.btn,
+    collapseMenuItem.btn
   );
   moreWrap.append(moreBtn, moreMenu);
 
-  const collapseBtn = createHtml(doc, "button", "zsn-icon-btn");
-  collapseBtn.type = "button";
-  collapseBtn.title = "收起左侧伴读笔记栏 (Alt+Shift+N)";
-  collapseBtn.appendChild(createSvgIcon(doc, ["M11.5 16.5 7 12l4.5-4.5", "M17 16.5 12.5 12 17 7.5"], 15, "1.7"));
+  const splitBtn = createHtml(doc, "button", "zsn-icon-btn zsn-split-toggle-btn");
+  splitBtn.type = "button";
+  splitBtn.title = "展开双笔记分屏（右侧目录对比与笔记间划词链接）";
+  splitBtn.setAttribute("aria-pressed", "false");
+  splitBtn.appendChild(
+    createSvgIcon(
+      doc,
+      ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5Z", "M12 3v18"],
+      15,
+      "1.7"
+    )
+  );
 
-  actions.append(createBtn, moreWrap, collapseBtn);
-  header.append(brandIcon, pickerBtn, actions);
+  const splitHeaderCtx = createHtml(doc, "div", "zsn-split-header-ctx");
+  const splitPaperLabel = createHtml(doc, "span", "zsn-paper-label");
+  splitPaperLabel.textContent = "等待打开论文…";
+  const splitModeBadge = createHtml(doc, "button", "zsn-mode-badge");
+  splitModeBadge.type = "button";
+  splitModeBadge.textContent = "跟随论文";
+  splitModeBadge.title = "点击切换「跟随论文 / 固定当前笔记」模式";
+  splitHeaderCtx.append(splitPaperLabel, splitModeBadge);
+
+  actions.append(createBtn, moreWrap, splitBtn);
+  header.append(brandIcon, pickerBtn, splitHeaderCtx, actions);
 
   // 4. Context subbar
   const subbar = createHtml(doc, "div", "zsn-subbar");
@@ -318,9 +340,71 @@ export function createPaneView(
   modeBadge.title = "点击切换「跟随论文 / 固定当前笔记」模式";
   subbar.append(paperLabel, modeBadge);
 
-  // 5. Body container: native <note-editor> host + Zotero-native full-pane Notes Browser + toasts
+  // 5. Body container: Responsive Dual-Note Split Workspace (Pane A + Draggable Divider + Pane B) + toasts
   const body = createHtml(doc, "div", "zsn-body");
+  const splitWorkspace = createHtml(doc, "div", "zsn-split-workspace");
+  splitWorkspace.dataset.splitMode = "single";
+  splitWorkspace.dataset.orientation = "horizontal";
+
+  const primarySlot = createHtml(doc, "div", "zsn-pane-slot zsn-pane-primary");
+  const priHeader = createHtml(doc, "div", "zsn-pane-header zsn-pri-header");
+  const priDot = createHtml(doc, "span", "zsn-pane-dot");
+  const priPickerBtn = createHtml(doc, "button", "zsn-pane-picker-btn");
+  priPickerBtn.type = "button";
+  priPickerBtn.setAttribute("aria-expanded", "false");
+  priPickerBtn.title = "切换主笔记";
+  const priPickerLabel = createHtml(doc, "span", "zsn-pane-picker-label");
+  priPickerLabel.textContent = "所有笔记";
+  const priPickerChevron = createHtml(doc, "span", "zsn-note-picker-chevron");
+  priPickerChevron.appendChild(createSvgIcon(doc, ["m6 9 6 6 6-6"], 11, "1.9"));
+  priPickerBtn.append(priPickerLabel, priPickerChevron);
+  priHeader.append(priDot, priPickerBtn);
+
+  const priBody = createHtml(doc, "div", "zsn-pane-body zsn-pri-body");
   const editorHostEl = createHtml(doc, "div", "zsn-editor-host");
+
+  const splitDivider = createHtml(doc, "div", "zsn-split-divider");
+  splitDivider.id = "zsn-split-divider";
+  splitDivider.setAttribute("role", "separator");
+  splitDivider.setAttribute("aria-orientation", "vertical");
+  splitDivider.title = "拖动调节两份笔记的分区比例（双击恢复均分）";
+  splitDivider.hidden = true;
+
+  const secondarySlot = createHtml(doc, "div", "zsn-pane-slot zsn-pane-secondary");
+  secondarySlot.hidden = true;
+
+  const secHeader = createHtml(doc, "div", "zsn-pane-header zsn-sec-header");
+  const secDot = createHtml(doc, "span", "zsn-pane-dot");
+  const secPickerBtn = createHtml(doc, "button", "zsn-pane-picker-btn");
+  secPickerBtn.type = "button";
+  secPickerBtn.title = "切换对比笔记";
+  const secPickerLabel = createHtml(doc, "span", "zsn-pane-picker-label");
+  secPickerLabel.textContent = "选择对比笔记";
+  const secPickerChevron = createHtml(doc, "span", "zsn-note-picker-chevron");
+  secPickerChevron.appendChild(createSvgIcon(doc, ["m6 9 6 6 6-6"], 11, "1.9"));
+  secPickerBtn.append(secPickerLabel, secPickerChevron);
+
+  const secCloseBtn = createHtml(doc, "button", "zsn-sec-close-btn");
+  secCloseBtn.type = "button";
+  secCloseBtn.title = "关闭双笔记分屏";
+  secCloseBtn.appendChild(createSvgIcon(doc, ["M18 6 6 18", "M6 6l12 12"], 13, "1.9"));
+  secHeader.append(secDot, secPickerBtn, secCloseBtn);
+
+  const secBody = createHtml(doc, "div", "zsn-pane-body zsn-sec-body");
+  const secondaryEditorHostEl = createHtml(doc, "div", "zsn-editor-host zsn-sec-editor-host");
+  const secBrowser = createNoteBrowser({
+    doc,
+    onSelect: (noteKey) => callbacks.onSelectSecondaryNote?.(noteKey),
+    onLoadAllNotes: () => callbacks.onLoadAllNotes(),
+    onClose: () => callbacks.onCloseSplit?.(),
+  });
+  cleanup.add(secBrowser.destroy);
+  secBody.append(secondaryEditorHostEl, secBrowser.el);
+  secondarySlot.append(secHeader, secBody);
+
+  const splitDragShield = createHtml(doc, "div", "zsn-split-drag-shield");
+  splitDragShield.id = "zsn-split-drag-shield";
+  splitDragShield.hidden = true;
 
   const notesBrowser = createHtml(doc, "div", "zsn-notes-browser");
   notesBrowser.hidden = true;
@@ -413,8 +497,62 @@ export function createPaneView(
   cardCtxMenu.append(ctxOpenBtn, ctxDivider, ctxDeleteBtn);
   (doc.body || doc.documentElement).appendChild(cardCtxMenu);
 
-  body.append(editorHostEl, notesBrowser, toastHostEl);
+  priBody.append(editorHostEl, notesBrowser);
+  primarySlot.append(priHeader, priBody);
+  splitWorkspace.append(primarySlot, splitDivider, secondarySlot, splitDragShield);
+  body.append(splitWorkspace, toastHostEl);
   paneEl.append(header, subbar, body);
+
+  // Smart Responsive Split Orientation (CSS-only flex-direction switch with hysteresis — NEVER reparents <note-editor>)
+  let currentSplitMode: SplitMode = "single";
+  let currentSplitRatio = 0.5;
+  let currentOrientation: SplitOrientation = "horizontal";
+  let orientationInitialized = false;
+  let draggingSplitDivider = false;
+
+  const clampRatio = (r: number) => Math.max(0.22, Math.min(0.78, Number.isFinite(r) ? r : 0.5));
+
+  const applySplitFlex = () => {
+    if (currentSplitMode === "single") {
+      primarySlot.style.flex = "1 1 0%";
+      secondarySlot.style.flex = "";
+    } else {
+      const r = clampRatio(currentSplitRatio);
+      primarySlot.style.flex = `${r} 1 0%`;
+      secondarySlot.style.flex = `${1 - r} 1 0%`;
+    }
+  };
+
+  const updateSmartOrientation = () => {
+    const rect = splitWorkspace.getBoundingClientRect();
+    const w = rect.width;
+    const h = rect.height;
+    if (w <= 0 || h <= 0) return;
+    const aspect = w / h;
+    let next: SplitOrientation = currentOrientation;
+    if (!orientationInitialized) {
+      orientationInitialized = true;
+      next = aspect >= 1.0 ? "horizontal" : "vertical";
+    } else if (currentOrientation === "horizontal" && aspect <= 0.88) {
+      next = "vertical";
+    } else if (currentOrientation === "vertical" && aspect >= 1.12) {
+      next = "horizontal";
+    }
+    if (next !== currentOrientation || splitWorkspace.dataset.orientation !== next) {
+      currentOrientation = next;
+      splitWorkspace.dataset.orientation = next;
+      splitDivider.setAttribute("aria-orientation", next === "horizontal" ? "vertical" : "horizontal");
+    }
+  };
+
+  const ResizeObs = (doc.defaultView as any)?.ResizeObserver || (globalThis as any).ResizeObserver;
+  if (typeof ResizeObs === "function") {
+    const ro = new ResizeObs(() => {
+      if (currentSplitMode !== "single") updateSmartOrientation();
+    });
+    ro.observe(splitWorkspace);
+    cleanup.addObserver(ro, "split-orientation");
+  }
 
   // Browser state (all levels collapsed by default; remembers single expanded folder)
   let latestState: PaneViewState | null = null;
@@ -482,17 +620,25 @@ export function createPaneView(
     const showingBrowser = browserOpen || !activeKey;
     pickerBtn.setAttribute("aria-expanded", String(showingBrowser));
     pickerBtn.classList.toggle("zsn-open", showingBrowser);
+    priPickerBtn.setAttribute("aria-expanded", String(showingBrowser));
+    priPickerBtn.classList.toggle("zsn-open", showingBrowser);
 
     if (activeNote) {
       const prefix = activeNote.kind === "better-notes-main" ? "[BN] " : "";
       const title = `${prefix}${activeNote.title || "未命名笔记"}`;
-      pickerLabel.textContent = showingBrowser ? `返回 · ${title}` : title;
-      pickerBtn.title = showingBrowser
+      const label = showingBrowser ? `返回 · ${title}` : title;
+      const tip = showingBrowser
         ? `返回编辑「${title}」`
         : `${title}（点击展开全部笔记列表）`;
+      pickerLabel.textContent = label;
+      pickerBtn.title = tip;
+      priPickerLabel.textContent = label;
+      priPickerBtn.title = tip;
     } else {
       pickerLabel.textContent = "所有笔记";
       pickerBtn.title = "检索全部笔记或点击 + 新建条目笔记";
+      priPickerLabel.textContent = "所有笔记";
+      priPickerBtn.title = "检索全部笔记或点击 + 新建条目笔记";
     }
   };
 
@@ -1039,10 +1185,22 @@ export function createPaneView(
     callbacks.onTogglePinMode();
   });
   bind(modeBadge, "click", () => callbacks.onTogglePinMode());
+  bind(splitModeBadge, "click", () => callbacks.onTogglePinMode());
+  bind(priPickerBtn, "mousedown", (e) => e.preventDefault());
+  bind(priPickerBtn, "click", (e) => {
+    e.stopPropagation();
+    if (notesBrowser.hidden) openBrowser(true);
+    else closeBrowser();
+  });
   bind(mathMenuItem.btn, "mousedown", (e) => e.preventDefault());
   bind(mathMenuItem.btn, "click", () => {
     closeMenu();
     callbacks.onInsertMath(moreBtn.getBoundingClientRect());
+  });
+  bind(codeMenuItem.btn, "mousedown", (e) => e.preventDefault());
+  bind(codeMenuItem.btn, "click", () => {
+    closeMenu();
+    callbacks.onInsertCode?.(moreBtn.getBoundingClientRect());
   });
   bind(captureMenuItem.btn, "mousedown", (e) => e.preventDefault());
   bind(captureMenuItem.btn, "click", () => {
@@ -1052,12 +1210,47 @@ export function createPaneView(
   bind(refreshMenuItem.btn, "click", () => {
     closeMenu();
     allLibraryNotes = null;
+    secBrowser.invalidateCache();
     callbacks.onRefreshNotes();
     if (!notesBrowser.hidden) refreshAllLibraryNotes();
   });
-  bind(collapseBtn, "click", () => {
+  bind(collapseMenuItem.btn, "click", () => {
     closeMenu();
     callbacks.onToggleCollapse();
+  });
+  bind(splitBtn, "mousedown", (e) => e.preventDefault());
+  bind(splitBtn, "click", () => {
+    closeMenu();
+    if (callbacks.onToggleSplit) callbacks.onToggleSplit();
+    else callbacks.onToggleCollapse();
+  });
+  bind(secPickerBtn, "mousedown", (e) => e.preventDefault());
+  bind(secPickerBtn, "click", () => {
+    callbacks.onOpenSecondaryBrowser?.();
+  });
+  bind(secCloseBtn, "mousedown", (e) => e.preventDefault());
+  bind(secCloseBtn, "click", () => {
+    callbacks.onCloseSplit?.();
+  });
+  bind(primarySlot, "mousedown", () => callbacks.onActivatePane?.("A"), true);
+  bind(secondarySlot, "mousedown", () => callbacks.onActivatePane?.("B"), true);
+
+  bind(splitDivider, "mousedown", (ev) => {
+    const e = ev as MouseEvent;
+    if (e.button !== 0 || currentSplitMode === "single") return;
+    e.preventDefault();
+    e.stopPropagation();
+    draggingSplitDivider = true;
+    splitDivider.classList.add("zsn-dragging");
+    splitDragShield.hidden = false;
+    splitDragShield.style.cursor = currentOrientation === "horizontal" ? "ew-resize" : "ns-resize";
+  });
+  bind(splitDivider, "dblclick", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    currentSplitRatio = 0.5;
+    applySplitFlex();
+    callbacks.onSetSplitRatio?.(0.5, true);
   });
   bind(
     doc,
@@ -1083,8 +1276,19 @@ export function createPaneView(
   bind(browserBody, "scroll", () => { if (!cardCtxMenu.hidden) closeCardCtxMenu(); }, true);
   const dragWin = doc.defaultView || doc;
   bind(dragWin, "mousemove", (ev) => {
-    if (!draggingFolderResizer || !activeCollapsedWrap) return;
     const e = ev as MouseEvent;
+    if (draggingSplitDivider) {
+      const rect = splitWorkspace.getBoundingClientRect();
+      const raw =
+        currentOrientation === "horizontal"
+          ? (e.clientX - rect.left) / Math.max(1, rect.width)
+          : (e.clientY - rect.top) / Math.max(1, rect.height);
+      currentSplitRatio = clampRatio(raw);
+      applySplitFlex();
+      callbacks.onSetSplitRatio?.(currentSplitRatio, false);
+      return;
+    }
+    if (!draggingFolderResizer || !activeCollapsedWrap) return;
     const next = Math.max(36, Math.min(folderDragMaxHeight, Math.round(folderDragStartHeight + (e.clientY - folderDragStartY))));
     folderListHeight = next;
     activeCollapsedWrap.style.height = `${next}px`;
@@ -1092,6 +1296,12 @@ export function createPaneView(
     activeCollapsedWrap.style.flex = "0 0 auto";
   });
   const stopFolderResize = () => {
+    if (draggingSplitDivider) {
+      draggingSplitDivider = false;
+      splitDivider.classList.remove("zsn-dragging");
+      splitDragShield.hidden = true;
+      callbacks.onSetSplitRatio?.(currentSplitRatio, true);
+    }
     if (!draggingFolderResizer) return;
     draggingFolderResizer = false;
     activeResizerEl?.classList.remove("zsn-dragging");
@@ -1128,20 +1338,83 @@ export function createPaneView(
       searchInput.value = "";
     }
 
+    const nextSplitMode: SplitMode = state.splitMode ?? "single";
+    const splitOpen = nextSplitMode !== "single";
+    const splitModeChanged = currentSplitMode !== nextSplitMode;
+    currentSplitMode = nextSplitMode;
+    if (!draggingSplitDivider && typeof state.splitRatio === "number") {
+      currentSplitRatio = clampRatio(state.splitRatio);
+    }
+
     const showPane = state.visible && !state.collapsed;
+    paneEl.classList.toggle("zsn-has-split", splitOpen);
     if (showPane) {
       paneEl.removeAttribute("hidden");
       paneEl.removeAttribute("collapsed");
       paneEl.removeAttribute("width");
       if (!state.floating) {
-        const clamped = clampPaneWidth(state.width, doc.defaultView?.innerWidth);
+        const clamped = clampPaneWidth(
+          state.width,
+          doc.defaultView?.innerWidth,
+          splitOpen,
+          state.maxDockedWidth
+        );
         paneEl.style.width = `${clamped}px`;
         paneEl.style.flexBasis = `${clamped}px`;
+        paneEl.style.maxWidth = state.maxDockedWidth ? `${state.maxDockedWidth}px` : "";
+      } else {
+        paneEl.style.maxWidth = "";
       }
     } else {
       closeMenu();
       closeCardCtxMenu();
       paneEl.setAttribute("hidden", "true");
+    }
+
+    splitWorkspace.dataset.splitMode = nextSplitMode;
+    splitBtn.classList.toggle("zsn-active", splitOpen);
+    splitBtn.setAttribute("aria-pressed", String(splitOpen));
+    splitBtn.title = splitOpen
+      ? "关闭双笔记分屏"
+      : "展开双笔记分屏（右侧目录对比与笔记间划词链接）";
+
+    splitDivider.hidden = !splitOpen;
+    secondarySlot.hidden = !splitOpen;
+    const activePane = state.activePaneId ?? "A";
+    primarySlot.classList.toggle("zsn-pane-focused", splitOpen && activePane === "A");
+    secondarySlot.classList.toggle("zsn-pane-focused", splitOpen && activePane === "B");
+
+    if (splitOpen) {
+      applySplitFlex();
+      updateSmartOrientation();
+      const showingSecBrowser = nextSplitMode === "browser";
+      const secTitle = state.secondaryNoteTitle || "";
+      secPickerBtn.classList.toggle("zsn-open", showingSecBrowser);
+      secPickerLabel.textContent = showingSecBrowser
+        ? (secTitle ? `返回 · ${secTitle}` : "选择对比笔记")
+        : (secTitle || "对比笔记");
+      secPickerBtn.title = showingSecBrowser
+        ? (secTitle ? `返回编辑「${secTitle}」` : "从目录选择对比笔记")
+        : `${secTitle || "对比笔记"}（点击切换对比笔记）`;
+      secBrowser.update({
+        paperNotes: state.notes,
+        libraryID: state.libraryID,
+        primaryKey: state.activeNoteStableKey,
+        secondaryKey: state.secondaryNoteStableKey ?? null,
+        visible: showPane && showingSecBrowser,
+      });
+      if (splitModeChanged && showingSecBrowser && showPane) {
+        secBrowser.focusSearch();
+      }
+    } else {
+      applySplitFlex();
+      secBrowser.update({
+        paperNotes: state.notes,
+        libraryID: state.libraryID,
+        primaryKey: state.activeNoteStableKey,
+        secondaryKey: null,
+        visible: false,
+      });
     }
 
     if (showPane && !state.floating) {
@@ -1191,12 +1464,17 @@ export function createPaneView(
 
     createBtn.disabled = !state.editable;
     mathMenuItem.btn.disabled = !hasActiveNote || shouldShowBrowser || state.activeNoteEditable === false;
+    codeMenuItem.btn.disabled = !hasActiveNote || shouldShowBrowser || state.activeNoteEditable === false;
 
     paperLabel.textContent = state.paperTitle || "伴读笔记";
     paperLabel.title = state.paperTitle || "";
+    splitPaperLabel.textContent = state.paperTitle || "伴读笔记";
+    splitPaperLabel.title = state.paperTitle || "";
 
     modeBadge.textContent = state.pinMode ? "已固定笔记" : "跟随论文";
     modeBadge.classList.toggle("zsn-pinned", state.pinMode);
+    splitModeBadge.textContent = state.pinMode ? "已固定笔记" : "跟随论文";
+    splitModeBadge.classList.toggle("zsn-pinned", state.pinMode);
   };
 
   const showToast = (options: ToastOptions) => {
@@ -1234,6 +1512,7 @@ export function createPaneView(
     splitterEl,
     headerEl: header,
     editorHostEl,
+    secondaryEditorHostEl,
     toastHostEl,
     updateState,
     showToast,

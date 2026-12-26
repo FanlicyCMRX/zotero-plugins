@@ -174,68 +174,78 @@ export function attachReaderToolbarButton(
 
   const ensureVtabButton = (): boolean => {
     const candidate = mainDoc.querySelector<HTMLElement>(".v-tab-container");
-    if (observer) {
-      // Rebind even to hidden rails so attribute changes can restore the slot.
-      observer.disconnect();
-      const options = { attributes: true, attributeFilter: ["hidden", "style", "class"] };
-      const containers = new Set(
-        [
-          mainDoc.getElementById?.("browser"),
-          mainDoc.querySelector("#zotero-pane-stack > hbox"),
-          mainDoc.getElementById?.("tab-bar-container"),
-          candidate?.parentElement,
-          candidate,
-        ].filter(Boolean)
-      );
-      for (const target of containers) {
-        observer.observe(target as Node, { ...options, childList: true });
+    observer?.disconnect();
+    try {
+      const rail = findVerticalSidebar(candidate);
+      hasVerticalSidebar = !!rail;
+      syncEdgeHandle();
+      if (!rail) {
+        vtabSlot?.remove();
+        vtabSlot = vtabBtn = vtabIconHost = null;
+        lastVtabActive = null;
+        return false;
+      }
+
+      // While the companion pane is hidden (e.g. startup or Add-ons Manager tab), wait until
+      // Ethereal Style finishes populating .v-tab-container before inserting our hidden slot.
+      const hasForeignChild = Array.from(rail.children).some(child => child !== vtabSlot);
+      if (!visible && !hasForeignChild) {
+        return true;
+      }
+
+      if (vtabSlot && vtabSlot.isConnected && rail.contains(vtabSlot)) {
+        positionVtabSlot(rail, vtabSlot);
+        return true;
+      }
+
+      vtabSlot?.remove();
+      const slot = createHtml(mainDoc, "div", "zsn-vtab-slot");
+      slot.id = VTAB_SLOT_ID;
+
+      const btn = createHtml(mainDoc, "button", "zsn-vtab-btn");
+      btn.type = "button";
+      btn.setAttribute("aria-label", "伴读笔记栏");
+
+      const iconHost = createHtml(mainDoc, "span", "zsn-vtab-icon");
+      const label = createHtml(mainDoc, "span", "zsn-vtab-label");
+      label.textContent = "伴读笔记";
+
+      btn.append(iconHost, label);
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggle();
+      });
+      slot.appendChild(btn);
+
+      positionVtabSlot(rail, slot);
+
+      vtabSlot = slot;
+      vtabBtn = btn;
+      vtabIconHost = iconHost;
+      lastVtabActive = null;
+      updateVtabVisual();
+      // Avoid showing duplicate toggle inside the reader top toolbar when mounted on the left rail
+      clearReaderButtons();
+      return true;
+    } finally {
+      if (observer && !destroyed) {
+        // Rebind AFTER our own DOM updates so inserting our slot never self-triggers a mutation loop.
+        const options = { attributes: true, attributeFilter: ["hidden", "style", "class"] };
+        const containers = new Set(
+          [
+            mainDoc.getElementById?.("browser"),
+            mainDoc.querySelector("#zotero-pane-stack > hbox"),
+            mainDoc.getElementById?.("tab-bar-container"),
+            candidate?.parentElement,
+            candidate,
+          ].filter(Boolean)
+        );
+        for (const target of containers) {
+          observer.observe(target as Node, { ...options, childList: true });
+        }
       }
     }
-    const rail = findVerticalSidebar(candidate);
-    hasVerticalSidebar = !!rail;
-    syncEdgeHandle();
-    if (!rail) {
-      vtabSlot?.remove();
-      vtabSlot = vtabBtn = vtabIconHost = null;
-      lastVtabActive = null;
-      return false;
-    }
-
-    if (vtabSlot && vtabSlot.isConnected && rail.contains(vtabSlot)) {
-      positionVtabSlot(rail, vtabSlot);
-      return true;
-    }
-
-    vtabSlot?.remove();
-    const slot = createHtml(mainDoc, "div", "zsn-vtab-slot");
-    slot.id = VTAB_SLOT_ID;
-
-    const btn = createHtml(mainDoc, "button", "zsn-vtab-btn");
-    btn.type = "button";
-    btn.setAttribute("aria-label", "伴读笔记栏");
-
-    const iconHost = createHtml(mainDoc, "span", "zsn-vtab-icon");
-    const label = createHtml(mainDoc, "span", "zsn-vtab-label");
-    label.textContent = "伴读笔记";
-
-    btn.append(iconHost, label);
-    btn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      onToggle();
-    });
-    slot.appendChild(btn);
-
-    positionVtabSlot(rail, slot);
-
-    vtabSlot = slot;
-    vtabBtn = btn;
-    vtabIconHost = iconHost;
-    lastVtabActive = null;
-    updateVtabVisual();
-    // Avoid showing duplicate toggle inside the reader top toolbar when mounted on the left rail
-    clearReaderButtons();
-    return true;
   };
 
   const updateReaderButtonVisual = (btn: HTMLButtonElement) => {

@@ -21,6 +21,16 @@
               "strict_max_version": "11.*"
             }
           }
+        },
+        {
+          "version": "1.0.0",
+          "update_link": "https://github.com/FanlicyCMRX/zotero-plugins/releases/download/zotero-side-notes-v1.0.0/zotero-side-notes.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "7.0",
+              "strict_max_version": "11.*"
+            }
+          }
         }
       ]
     }

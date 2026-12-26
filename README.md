@@ -6,7 +6,7 @@
 
 | 插件 | 目录 | 简介 | 下载 |
 | --- | --- | --- | --- |
-| **Zotero Side Notes** | [`zotero-side-notes/`](./zotero-side-notes) | 解决 Zotero 阅读论文时右侧笔记与 AI 对话窗口互斥、频繁切换与视觉割裂的痛点。提供可磁吸停靠或自由浮空的左侧原生伴读笔记工作区（兼容 Better Notes 与 Awesome GPT），支持 AI 问答光标处写入与双向划词联动、可视化 LaTeX 公式编辑（双击修改、整块删除）及笔记要点一键回链原文 PDF。 | [Releases](https://github.com/FanlicyCMRX/zotero-plugins/releases) |
+| **Zotero Side Notes** | [`zotero-side-notes/`](./zotero-side-notes) | **v1.0.0 正式版**：左侧原生伴读笔记工作区（兼容 Better Notes 与 Awesome GPT），集成磁吸悬浮窗、智能双笔记分屏与划词互链、可视化 LaTeX 公式编辑、PPT 级无损图片标注、Typora 风格高亮代码块（支持自定义语法文件扩展）及 PDF 原文溯源回链。 | [Releases](https://github.com/FanlicyCMRX/zotero-plugins/releases) |
 
 ## 安装方法
 
@@ -33,8 +33,8 @@ npm run build
 推送对应插件的标签即可自动触发构建并发布 Release（附带 `.xpi` 安装包）：
 
 ```bash
-git tag zotero-side-notes-v0.6.2
-git push origin zotero-side-notes-v0.6.2
+git tag zotero-side-notes-v1.0.0
+git push origin zotero-side-notes-v1.0.0
 ```
 
 ## License

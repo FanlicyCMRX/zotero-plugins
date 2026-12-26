@@ -2,7 +2,7 @@
       xmlns:html="http://www.w3.org/1999/xhtml"
       onload="Zotero.SideNotes &amp;&amp; Zotero.SideNotes.initPrefsPane(document)">
   <html:div class="zsn-pref-root">
-    <html:div class="zsn-pref-subtitle">左侧原生伴读笔记栏 · 浮空窗口、原文链接与双向 AI 联动设置（更改即时生效）</html:div>
+    <html:div class="zsn-pref-subtitle">Zotero Side Notes v1.0.0 · 伴读笔记、双栏互链、公式与代码块工作区设置（更改即时生效）</html:div>
 
     <html:section class="zsn-pref-card">
       <html:h3 class="zsn-pref-section-title">窗口与浮空模式</html:h3>
@@ -37,7 +37,7 @@
       <html:div class="zsn-pref-row zsn-pref-action-row">
         <html:span class="zsn-pref-row-body">
           <html:span class="zsn-pref-label">窗口位置与尺寸</html:span>
-          <html:span class="zsn-pref-desc">恢复默认侧栏宽度、目录高度与浮空窗口坐标。</html:span>
+          <html:span class="zsn-pref-desc">恢复默认侧栏宽度、目录高度、分屏比例与浮空窗口坐标。</html:span>
         </html:span>
         <html:div class="zsn-pref-action-group">
           <html:span id="zsn-pref-reset-status" class="zsn-pref-status"></html:span>
@@ -83,6 +83,46 @@
           <html:span class="zsn-pref-desc">在 Awesome GPT 回答和划词工具栏中提供「写入笔记」入口。</html:span>
         </html:span>
       </html:label>
+    </html:section>
+
+    <html:section class="zsn-pref-card">
+      <html:h3 class="zsn-pref-section-title">代码块与语法高亮扩展</html:h3>
+
+      <html:div class="zsn-pref-row zsn-pref-select-row">
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">默认代码语言</html:span>
+          <html:span class="zsn-pref-desc">打开 &lt;/&gt; 代码块助手时的默认高亮语言，推荐使用自动识别。</html:span>
+        </html:span>
+        <html:select id="zsn-pref-code-lang" class="zsn-pref-select"></html:select>
+      </html:div>
+
+      <html:label class="zsn-pref-row zsn-pref-check-row">
+        <html:input id="zsn-pref-code-autocomplete" type="checkbox" />
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">代码块内开启智能语法补全</html:span>
+          <html:span class="zsn-pref-desc">输入关键字、内置函数或当前代码标识符时弹出补全列表（也可按 Ctrl+Space 手动触发）。</html:span>
+        </html:span>
+      </html:label>
+
+      <html:div class="zsn-pref-row zsn-pref-col-row">
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">自定义高亮语法文件（JSON / TextMate .tmLanguage.json）</html:span>
+          <html:span class="zsn-pref-desc">支持导入插件声明式 JSON 语法或 VS Code TextMate 语法文件，保存后立即在所有窗口生效。</html:span>
+        </html:span>
+
+        <html:div class="zsn-pref-grammar-toolbar">
+          <html:input id="zsn-pref-grammar-file" type="file" accept=".json,.tmLanguage.json,application/json" style="display:none" />
+          <html:button id="zsn-pref-grammar-import" type="button" class="zsn-pref-btn">导入语法文件…</html:button>
+          <html:button id="zsn-pref-grammar-sample" type="button" class="zsn-pref-btn">载入示例模板</html:button>
+          <html:button id="zsn-pref-grammar-save" type="button" class="zsn-pref-btn zsn-pref-btn-primary">校验并保存语法</html:button>
+        </html:div>
+
+        <html:textarea id="zsn-pref-grammar-input" class="zsn-pref-textarea" rows="7" spellcheck="false"
+                       placeholder="在此粘贴自定义语法 JSON 或 TextMate .tmLanguage.json 内容，或点击上方「导入语法文件…」"></html:textarea>
+        <html:div id="zsn-pref-grammar-status" class="zsn-pref-status"></html:div>
+
+        <html:div id="zsn-pref-grammar-list" class="zsn-pref-grammar-list"></html:div>
+      </html:div>
     </html:section>
   </html:div>
 </vbox>

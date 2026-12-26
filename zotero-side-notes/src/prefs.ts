@@ -1,4 +1,4 @@
-import { PREF_BRANCH, type BindingState, type FloatRect } from "./types";
+import { PREF_BRANCH, type BindingState, type CustomCodeGrammar, type FloatRect } from "./types";
 import { PANE_DEFAULT_WIDTH } from "./utils";
 
 const env = globalThis as any;
@@ -19,6 +19,11 @@ const DEFAULT_PREFS = {
   enableNoteToAiSync: true,
   enableAiCapture: true,
   enableNoteLinkPopover: true,
+  splitRatio: 0.5,
+  codeDefaultLang: "auto",
+  enableCodeAutocomplete: true,
+  customCodeGrammars: "[]",
+  codeLangMap: "{}",
 };
 
 export function getPref<K extends keyof typeof DEFAULT_PREFS>(name: K): typeof DEFAULT_PREFS[K] {
@@ -49,7 +54,7 @@ export function writeFloatRect(rect: FloatRect) {
 }
 
 export function resetLayoutPrefs() {
-  for (const key of ["width", "floating", "floatX", "floatY", "floatWidth", "floatHeight", "folderListHeight"] as const) {
+  for (const key of ["width", "floating", "floatX", "floatY", "floatWidth", "floatHeight", "folderListHeight", "splitRatio"] as const) {
     setPref(key, DEFAULT_PREFS[key]);
   }
 }
@@ -68,6 +73,54 @@ export function readBindings(): BindingState {
 
 export function writeBindings(state: BindingState) {
   setPref("bindings", JSON.stringify(state));
+}
+
+export function readCustomCodeGrammars(): CustomCodeGrammar[] {
+  try {
+    const parsed = JSON.parse(getPref("customCodeGrammars"));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (g): g is CustomCodeGrammar =>
+        Boolean(g && typeof g === "object" && typeof g.id === "string" && g.id.trim() && typeof g.name === "string" && g.name.trim())
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function writeCustomCodeGrammars(list: CustomCodeGrammar[]) {
+  setPref("customCodeGrammars", JSON.stringify(list));
+}
+
+const CODE_LANG_MAP_LIMIT = 200;
+
+function loadCodeLangMap(): Record<string, string> {
+  try {
+    const parsed = JSON.parse(getPref("codeLangMap"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0)
+    );
+  } catch {
+    return {};
+  }
+}
+
+export function readCodeLang(noteKey: string, codeHash: string): string | null {
+  if (!noteKey || !codeHash) return null;
+  const map = loadCodeLangMap();
+  return map[`${noteKey}::${codeHash}`] ?? null;
+}
+
+export function rememberCodeLang(noteKey: string, codeHash: string, lang: string) {
+  if (!noteKey || !codeHash || !lang || lang === "auto") return;
+  const key = `${noteKey}::${codeHash}`;
+  const map = loadCodeLangMap();
+  delete map[key];
+  map[key] = lang;
+  const entries = Object.entries(map);
+  const bounded = entries.length > CODE_LANG_MAP_LIMIT ? entries.slice(-CODE_LANG_MAP_LIMIT) : entries;
+  setPref("codeLangMap", JSON.stringify(Object.fromEntries(bounded)));
 }
 
 export function clearAllPrefs() {

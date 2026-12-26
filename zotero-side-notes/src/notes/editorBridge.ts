@@ -1,3 +1,6 @@
+import { highlightCodeToZoteroNoteHtml } from "../code/syntaxEngine";
+import { rememberCodeLang } from "../prefs";
+import { attachCodeNodeInteraction, replaceCodeBlockInDom } from "./codeNodeInteraction";
 import type { EditorBridgeHandle, EditorMountOptions, InsertResult, NoteSelectionOptions, PdfLinkAnnotation } from "../types";
 import { buildLinkedNoteSpanHtml } from "./pdfLinkResolver";
 import { CleanupManager } from "../lifecycle/cleanupManager";
@@ -8,11 +11,22 @@ import { attachNoteSelectionSync, linkableNoteSegments } from "../capture/noteTo
 import { buildMathNoteHtml } from "../ui/mathCatalog";
 import { attachMathNodeInteraction, canChangeMathDisplayMode, readMathLatex, replaceMathNodeInDom } from "./mathNodeInteraction";
 import { SVG_NS } from "../utils";
+import { attachImageNodeInteraction, replaceNoteImage, type ImageTarget } from "./imageNodeInteraction";
+import type { NoteAnchor, NoteSelectionSnapshot, PaneId, SelectionViewportRect, StableItemKey } from "../types";
+import { applyNoteLinkToEditor, attachNoteLinkClickInterceptor, captureEditorSelectionSnapshot,
+  createStagedHighlightController, removeNoteLinkFromEditor, revealAnchorInEditor } from "./editorLinkAdapter";
 
 const guard = new IdempotencyGuard(1800);
 const pending = new Set<string>();
 const env = globalThis as any;
+let codeTokenSequence = 0;
+function saveCodeLanguage(key: string, block: ReturnType<typeof highlightCodeToZoteroNoteHtml>) {
+  // Preference failures must not make a completed write appear retryable.
+  try { rememberCodeLang(key, block.codeHash, block.language); }
+  catch (error) { env.Zotero?.logError?.(error); }
+}
 let mathTokenSequence = 0;
+let imageTokenSequence = 0;
 
 const VOID_HTML_TAGS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -146,9 +160,117 @@ export class EditorBridge implements EditorBridgeHandle {
   private enhancedIframeWin: Window | null = null;
   private enhancedIframeDoc: Document | null = null;
   private enhancedCallback: EditorMountOptions["onNoteSelectionChange"] | undefined;
+  private onOpenCodePalette?: EditorMountOptions["onOpenCodePalette"];
+  private onEditCodeBlock?: EditorMountOptions["onEditCodeBlock"];
+  private enhancedCodeCallback?: EditorMountOptions["onOpenCodePalette"];
+  private activeCodeEdit?: {
+    token: string;
+    generation: number;
+    noteKey: string;
+    document: Document;
+    root: HTMLElement;
+    element: Element;
+    original: string;
+  };
   private enhancedMathCallback?: EditorMountOptions["onOpenMathPalette"];
   private syncToolbarMathBtn?: () => void;
-  private mathGeneration = 0;
+  private editorGeneration = 0;
+  private mountGeneration = 0;
+  private onClickNoteLink?: EditorMountOptions["onClickNoteLink"];
+  private onFocusPane?: EditorMountOptions["onFocusPane"];
+  private stagedHighlight?: ReturnType<typeof createStagedHighlightController>;
+  private readyInstance: any = null;
+  private waiters = new Set<(ready: boolean) => void>();
+
+  getGeneration() { return this.mountGeneration; }
+
+  private completeReady(inst: any) {
+    this.readyInstance = inst;
+    for (const finish of this.waiters) finish(Boolean(inst));
+  }
+
+  private resetMount() {
+    this.mountGeneration++;
+    this.applyingLink = false;
+    this.completeReady(null);
+    this.stagedHighlight?.(null);
+    this.iframeCleanup?.runAll();
+    this.iframeCleanup = null;
+    this.stagedHighlight = undefined;
+  }
+
+  whenReady(expectedKey?: StableItemKey, signal?: AbortSignal): Promise<boolean> {
+    if (!this.editor || signal?.aborted || (expectedKey && expectedKey !== this.getActiveNoteStableKey()))
+      return Promise.resolve(false);
+    if (this.linkFrame()) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const abort = () => finish(false);
+      const finish = (ready: boolean) => {
+        this.waiters.delete(finish);
+        signal?.removeEventListener("abort", abort);
+        env.clearTimeout(timer);
+        resolve(ready);
+      };
+      const timer = env.setTimeout(abort, 5000);
+      this.waiters.add(finish);
+      signal?.addEventListener("abort", abort);
+    });
+  }
+
+  private linkFrame() {
+    try {
+      const inst = this.readyInstance;
+      const iframeWin = this.enhancedIframeWin, iframeDoc = this.enhancedIframeDoc;
+      if (inst && !inst._destroyed && inst === this.editor?.getCurrentInstance?.() &&
+          iframeWin && iframeDoc && iframeWin.document === iframeDoc) return { inst, iframeWin, iframeDoc };
+    } catch { /* Frame replaced. */ }
+    return null;
+  }
+
+  captureSelectionSnapshot(pane: PaneId, viewportRect: SelectionViewportRect, fallbackText?: string, fallbackRawText?: string) {
+    const frame = this.linkFrame(), noteKey = this.getActiveNoteStableKey();
+    return frame && noteKey ? captureEditorSelectionSnapshot({ ...frame, pane, noteKey,
+      generation: this.mountGeneration, viewportRect, fallbackText, fallbackRawText }) : null;
+  }
+
+  private async writeLink(href: string, snapshot?: NoteSelectionSnapshot, linkEl?: Element): Promise<InsertResult> {
+    const key = this.getActiveNoteStableKey(), frame = this.linkFrame();
+    const fail = (message: string): InsertResult => ({ ok: false, method: "failed", message });
+    if (!frame || !key || this.readOnly || this.item.deleted || !this.item.isEditable() ||
+        (snapshot && (snapshot.noteKey !== key || snapshot.generation !== this.mountGeneration)))
+      return fail("笔记不可编辑或选段已失效");
+    if (pending.has(key)) return fail("笔记正在写入，请稍后重试");
+    pending.add(key);
+    this.applyingLink = true;
+    const generation = this.mountGeneration;
+    const isCurrent = () => generation === this.mountGeneration && this.linkFrame()?.inst === frame.inst && !this.readOnly;
+    try {
+      const result = snapshot ? await applyNoteLinkToEditor({ ...frame, snapshot, href, isCurrent })
+        : await removeNoteLinkFromEditor({ ...frame, href, linkEl });
+      return { ...result, noteStableKey: key };
+    } finally {
+      pending.delete(key);
+      if (generation === this.mountGeneration) this.applyingLink = false;
+    }
+  }
+
+  applyNoteLink(snapshot: NoteSelectionSnapshot, href: string) { return this.writeLink(href, snapshot); }
+  unlinkNoteLink(href: string, linkEl?: Element) { return this.writeLink(href, undefined, linkEl); }
+  revealAnchor(anchor: NoteAnchor, signal?: AbortSignal) {
+    const frame = this.linkFrame();
+    return frame ? revealAnchorInEditor({ ...frame, anchor, signal }) : Promise.resolve(false);
+  }
+  setStagedHighlight(snapshot: NoteSelectionSnapshot | null) {
+    this.stagedHighlight?.(snapshot?.generation === this.mountGeneration &&
+      snapshot.noteKey === this.getActiveNoteStableKey() ? snapshot : null);
+  }
+  private onEditImage?: EditorMountOptions["onEditImage"];
+  private activeImageEdit?: {
+    token: string;
+    generation: number;
+    noteKey: string;
+    target: ImageTarget;
+  };
   private onEditMathFormula?: EditorMountOptions["onEditMathFormula"];
   private activeMathEdit?: {
     token: string;
@@ -185,6 +307,11 @@ export class EditorBridge implements EditorBridgeHandle {
     onNoteSelectionChange,
     onOpenMathPalette,
     onEditMathFormula,
+    onOpenCodePalette,
+    onEditCodeBlock,
+    onEditImage,
+    onClickNoteLink,
+    onFocusPane,
   }: EditorMountOptions) {
     const nextReadOnly = !!readOnly || !noteItem.isEditable();
     const existing = this.editor;
@@ -198,7 +325,12 @@ export class EditorBridge implements EditorBridgeHandle {
     );
 
     if (canReuse) {
+      this.onClickNoteLink = onClickNoteLink;
+      this.onFocusPane = onFocusPane;
+      this.onEditImage = onEditImage;
       this.onEditMathFormula = onEditMathFormula;
+      this.onOpenCodePalette = onOpenCodePalette;
+      this.onEditCodeBlock = onEditCodeBlock;
       if (sameNote && this.readOnly === nextReadOnly) {
         this.item = noteItem;
         this.setTabID(tabID);
@@ -206,7 +338,10 @@ export class EditorBridge implements EditorBridgeHandle {
         return;
       }
       this.cancelMathEdit();
-      this.mathGeneration++;
+      this.cancelCodeEdit();
+      this.cancelImageEdit();
+      this.editorGeneration++;
+      if (!sameNote) this.resetMount();
       this.saveSync();
       const previousInst = existing.getCurrentInstance?.() ?? null;
       this.item = noteItem;
@@ -228,7 +363,12 @@ export class EditorBridge implements EditorBridgeHandle {
     }
 
     this.unmount();
+    this.onClickNoteLink = onClickNoteLink;
+    this.onFocusPane = onFocusPane;
+    this.onEditImage = onEditImage;
     this.onEditMathFormula = onEditMathFormula;
+    this.onOpenCodePalette = onOpenCodePalette;
+    this.onEditCodeBlock = onEditCodeBlock;
     const editor = (doc as any).createXULElement("note-editor");
     this.editor = editor;
     this.item = noteItem;
@@ -255,14 +395,18 @@ export class EditorBridge implements EditorBridgeHandle {
     expectedItemID?: number,
     previousInst?: any
   ) {
+    const generation = this.mountGeneration;
     try {
       if (!editor.getCurrentInstance) return;
       let inst: any;
-      for (let i = 0; i < 40 && editor === this.editor; i++) {
+      for (let i = 0; i < 40 && editor === this.editor && generation === this.mountGeneration; i++) {
         const candidate = editor.getCurrentInstance?.();
+        const switched =
+          Boolean(candidate) &&
+          (candidate !== previousInst ||
+            (Boolean(expectedItemID) && candidate._item?.id === expectedItemID));
         if (
-          candidate &&
-          candidate !== previousInst &&
+          switched &&
           (!expectedItemID || !candidate._item?.id || candidate._item.id === expectedItemID)
         ) {
           inst = candidate;
@@ -272,7 +416,7 @@ export class EditorBridge implements EditorBridgeHandle {
       }
       if (!inst || editor !== this.editor) return;
       if (inst._initPromise) await inst._initPromise;
-      if (editor !== this.editor || inst._destroyed || editor.getCurrentInstance() !== inst) return;
+      if (generation !== this.mountGeneration || editor !== this.editor || inst._destroyed || editor.getCurrentInstance() !== inst) return;
       const iframeWin: Window | undefined = inst._iframeWindow;
       const iframeDoc: Document | undefined = iframeWin?.document;
       if (!iframeWin || !iframeDoc) return;
@@ -282,9 +426,11 @@ export class EditorBridge implements EditorBridgeHandle {
         this.enhancedIframeWin === iframeWin &&
         this.enhancedIframeDoc === iframeDoc &&
         this.enhancedCallback === onSelectionChange &&
+        this.enhancedCodeCallback === this.onOpenCodePalette &&
         this.enhancedMathCallback === onOpenMathPalette
       ) {
         this.syncToolbarMathBtn?.();
+        this.completeReady(inst);
         return;
       }
       this.iframeCleanup?.runAll();
@@ -294,19 +440,117 @@ export class EditorBridge implements EditorBridgeHandle {
       this.enhancedIframeDoc = iframeDoc;
       this.enhancedCallback = onSelectionChange;
       this.enhancedMathCallback = onOpenMathPalette;
+      this.enhancedCodeCallback = this.onOpenCodePalette;
 
       // The iframe-local rule covers both existing and subsequently recreated buttons,
       // and adds a subtle lossless indicator for linked note summaries.
       const style = iframeDoc.createElement("style");
       style.setAttribute("data-zsn-hide-bn-toggle", "true");
       style.textContent =
-        ".bn-toggle-left-pane { display: none !important; }" +
-        "math-inline:not(.ProseMirror-selectednode), math-display:not(.ProseMirror-selectednode) { cursor: pointer; border-radius: 4px; transition: background-color 120ms ease; }" +
-        "math-inline:not(.ProseMirror-selectednode):hover, math-display:not(.ProseMirror-selectednode):hover { background-color: rgba(0, 122, 255, 0.08); }" +
-        "span.underline[data-annotation] { text-decoration: underline dotted rgba(0, 122, 255, 0.55); text-underline-offset: 3px; border-radius: 3px; transition: background-color 120ms ease; }" +
-        "span.underline[data-annotation]:hover { background-color: rgba(0, 122, 255, 0.08); }" +
         `
-        :where(.zsn-editor-math-btn) {
+        .popup-container .popup:has(a[href*="#zsn-note="]),
+        .popup-container .link-popup:has(a[href*="#zsn-note="]),
+        .popup-container .popup[data-zsn-hidden="true"],
+        .link-popup[data-zsn-hidden="true"] {
+          display: none !important;
+          visibility: hidden !important;
+          pointer-events: none !important;
+        }
+        ` +
+        ".bn-toggle-left-pane { display: none !important; }" +
+        ".ProseMirror img:not(.ProseMirror-separator) { cursor: zoom-in; transition: box-shadow 120ms ease; }" +
+        ".ProseMirror img:not(.ProseMirror-separator):hover { box-shadow: 0 0 0 2px rgba(63, 63, 70, 0.28); }" +
+        "math-inline:not(.ProseMirror-selectednode), math-display:not(.ProseMirror-selectednode) { cursor: pointer; border-radius: 4px; transition: background-color 120ms ease; }" +
+        "math-inline:not(.ProseMirror-selectednode):hover, math-display:not(.ProseMirror-selectednode):hover { background-color: rgba(63, 63, 70, 0.08); }" +
+        `
+        span.underline[data-annotation],
+        .ProseMirror a[href*="#zsn-note="],
+        a[href*="#zsn-note="] {
+          color: inherit !important;
+          text-decoration: underline dotted rgba(63, 63, 70, 0.52) !important;
+          text-decoration-thickness: 1.5px !important;
+          text-underline-offset: 3px !important;
+          border-bottom: none !important;
+          background-color: transparent;
+          border-radius: 3px;
+          cursor: pointer;
+          transition: background-color 120ms ease;
+        }
+        span.underline[data-annotation]:hover,
+        .ProseMirror a[href*="#zsn-note="]:hover,
+        a[href*="#zsn-note="]:hover {
+          color: inherit !important;
+          background-color: rgba(63, 63, 70, 0.08) !important;
+        }
+        @media (prefers-color-scheme: dark) {
+          span.underline[data-annotation],
+          .ProseMirror a[href*="#zsn-note="],
+          a[href*="#zsn-note="] {
+            text-decoration-color: rgba(212, 212, 216, 0.55) !important;
+          }
+          span.underline[data-annotation]:hover,
+          .ProseMirror a[href*="#zsn-note="]:hover,
+          a[href*="#zsn-note="]:hover {
+            background-color: rgba(255, 255, 255, 0.10) !important;
+          }
+        }
+        .ProseMirror pre:not(.math) {
+          background: #f6f6f7; border: 1px solid rgba(24, 24, 27, 0.10); border-radius: 6px;
+          padding: 11px 14px; margin: 8px 0; color: #18181b;
+          box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+          transition: border-color 140ms ease; box-sizing: border-box; max-width: 100%;
+          overflow-x: auto; white-space: pre; scrollbar-width: thin;
+          font-family: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+          font-size: 0.9em; line-height: 1.56; tab-size: 4;
+        }
+        .ProseMirror pre:not(.math):hover { border-color: rgba(24, 24, 27, 0.18); }
+        .zsn-code-overlay-bar {
+          position: fixed; z-index: 1000; transform: translateX(-100%); display: inline-flex;
+          align-items: center; gap: 2px; padding: 2px 4px; border-radius: 6px;
+          background: rgba(255, 255, 255, 0.92); color: #3f3f46; border: 1px solid rgba(24, 24, 27, 0.10);
+          box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+          backdrop-filter: blur(12px) saturate(160%);
+          font: 11px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+          white-space: nowrap; user-select: none;
+        }
+        .zsn-code-overlay-bar span {
+          max-width: 9em; overflow: hidden; text-overflow: ellipsis;
+          padding: 0 6px 0 4px; margin-inline-end: 2px;
+          border-inline-end: 1px solid rgba(24, 24, 27, 0.10);
+          font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+          font-size: 10.5px; font-weight: 500; color: #71717a;
+        }
+        .zsn-code-overlay-bar button {
+          appearance: none; -moz-appearance: none; background: transparent; background-image: none;
+          font: inherit; font-weight: 500; color: #27272a; border: 0;
+          border-radius: 4px; padding: 2px 6px; cursor: pointer;
+          transition: background-color 110ms ease, color 110ms ease;
+        }
+        .zsn-code-overlay-bar button:hover {
+          background: rgba(24, 24, 27, 0.07); color: #18181b;
+        }
+        .zsn-code-overlay-bar[hidden], .zsn-code-overlay-bar [hidden] { display: none !important; }
+        @media (prefers-color-scheme: dark) {
+          .ProseMirror pre:not(.math) {
+            background: #202124; border-color: rgba(255, 255, 255, 0.11); color: #e4e4e7;
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+          }
+          .ProseMirror pre:not(.math):hover { border-color: rgba(255, 255, 255, 0.20); }
+          .ProseMirror pre:not(.math) span[style*="color"] { filter: brightness(1.55) saturate(1.08); }
+          .zsn-code-overlay-bar {
+            background: rgba(36, 37, 41, 0.92); color: #e4e4e7;
+            border-color: rgba(255, 255, 255, 0.12);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.36);
+          }
+          .zsn-code-overlay-bar span {
+            color: #a1a1aa; border-inline-end-color: rgba(255, 255, 255, 0.12);
+          }
+          .zsn-code-overlay-bar button { color: #e4e4e7; }
+          .zsn-code-overlay-bar button:hover {
+            background: rgba(255, 255, 255, 0.11); color: #ffffff;
+          }
+        }
+        :where(.zsn-editor-math-btn), :where(.zsn-editor-code-btn) {
           background: transparent; border: 0; display: inline-flex;
           align-items: center; justify-content: center; cursor: pointer;
         }
@@ -314,15 +558,19 @@ export class EditorBridge implements EditorBridgeHandle {
         .toolbar[role="toolbar"] .middle,
         .toolbar .middle {
           flex-wrap: nowrap !important;
-          min-width: 0;
+          min-width: 0; overflow-x: auto; scrollbar-width: none;
+          justify-content: safe center;
         }
+        .toolbar[role="toolbar"] .middle::-webkit-scrollbar,
+        .toolbar .middle::-webkit-scrollbar { display: none; }
+        .toolbar .middle > * { flex-shrink: 0; }
         .toolbar[role="toolbar"] .start,
         .toolbar[role="toolbar"] .end,
         .toolbar .start,
         .toolbar .end {
           flex-shrink: 0;
         }
-        @media (max-width: 360px) {
+        @media (max-width: 400px) {
           .toolbar[role="toolbar"],
           .toolbar {
             padding-inline: 2px !important;
@@ -345,6 +593,22 @@ export class EditorBridge implements EditorBridgeHandle {
             height: 18px;
           }
         }
+        @media (max-width: 360px) {
+          .toolbar[role="toolbar"] .toolbar-button, .toolbar .toolbar-button { width: 24px !important; }
+        }
+        @media (max-width: 320px) {
+          .toolbar { --zsn-btn: 22px; --zsn-icon: 16px; }
+          .toolbar[role="toolbar"] .toolbar-button, .toolbar .toolbar-button {
+            width: var(--zsn-btn) !important; min-width: 0 !important; padding-inline: 1px !important;
+          }
+          .toolbar[role="toolbar"] .toolbar-button svg, .toolbar .toolbar-button svg {
+            width: var(--zsn-icon); height: var(--zsn-icon);
+          }
+        }
+        @media (max-width: 260px) {
+          .toolbar { --zsn-btn: 19px; --zsn-icon: 14px; }
+          .toolbar[role="toolbar"] .toolbar-button, .toolbar .toolbar-button { padding-inline: 0 !important; }
+        }
         `;
       scope.addDom(style);
       (iframeDoc.head || iframeDoc.documentElement).appendChild(style);
@@ -352,6 +616,48 @@ export class EditorBridge implements EditorBridgeHandle {
         const frame = editor._iframe || editor.querySelector?.("#editor-view, browser, iframe") || editor;
         return frame?.getBoundingClientRect?.() ?? null;
       };
+      attachNoteLinkClickInterceptor({
+        hostWin: editor?.ownerDocument?.defaultView,
+        iframeWin, iframeDoc, scope, getFrameRect,
+        onClickNoteLink: event => this.onClickNoteLink?.(event),
+        onFocusPane: () => this.onFocusPane?.(),
+      });
+      this.stagedHighlight = createStagedHighlightController(iframeWin, iframeDoc, scope);
+      attachImageNodeInteraction({
+        iframeWin, scope, getFrameRect,
+        getInstance: () => editor.getCurrentInstance?.(),
+        getNote: () => this.item,
+        isReadOnly: () => !this.onEditImage || this.readOnly || !this.item?.isEditable?.() ||
+          editor !== this.editor || editor.getCurrentInstance?.()?._iframeWindow?.document !== iframeDoc,
+        onWarn: message => iframeWin.alert(message),
+        onRequestEdit: (target, bytes, mime, rect) => {
+          const noteKey = this.getActiveNoteStableKey();
+          if (!noteKey || !this.onEditImage) return;
+          const token = "image-" + ++imageTokenSequence;
+          this.activeImageEdit = { token, generation: this.editorGeneration, noteKey, target };
+          this.onEditImage({ token, noteKey, bytes, mime }, rect);
+        },
+      });
+      const codeReadOnly = () => {
+        const current = editor.getCurrentInstance?.();
+        return this.readOnly || !this.item?.isEditable?.() || current?._iframeWindow?.document !== iframeDoc ||
+          current._destroyed || current._readOnly || (current._item?.id != null && current._item.id !== this.item.id);
+      };
+      attachCodeNodeInteraction({
+        iframeWin, iframeDoc, scope, getFrameRect,
+        getNoteKey: () => this.getActiveNoteStableKey(),
+        isReadOnly: () => !this.onEditCodeBlock || codeReadOnly(),
+        onRequestEdit: (element, code, language, rect) => {
+          const noteKey = this.getActiveNoteStableKey();
+          const root = iframeDoc.querySelector<HTMLElement>(".ProseMirror");
+          if (!noteKey || !root?.contains(element) || !this.onEditCodeBlock) return;
+          const token = "code-" + ++codeTokenSequence;
+          this.activeCodeEdit = {
+            token, generation: this.editorGeneration, noteKey, document: iframeDoc, root, element, original: code,
+          };
+          this.onEditCodeBlock({ token, noteKey, code, language }, rect);
+        },
+      });
       attachMathNodeInteraction({
         iframeWin, iframeDoc, scope, getFrameRect,
         isReadOnly: () => {
@@ -365,7 +671,7 @@ export class EditorBridge implements EditorBridgeHandle {
           if (!noteKey || !root?.contains(element) || !this.onEditMathFormula) return;
           const token = "math-" + ++mathTokenSequence;
           this.activeMathEdit = {
-            token, generation: this.mathGeneration, noteKey, document: iframeDoc, root,
+            token, generation: this.editorGeneration, noteKey, document: iframeDoc, root,
             element, originalLatex: latex, originalDisplayMode: displayMode,
           };
           this.onEditMathFormula({
@@ -391,6 +697,13 @@ export class EditorBridge implements EditorBridgeHandle {
           const e = ev as KeyboardEvent;
           if (e.repeat || e.metaKey) return;
           const key = e.key.toLowerCase();
+          if (key === "k" && !e.isComposing && this.onOpenCodePalette && !codeReadOnly() &&
+              ((e.ctrlKey && e.shiftKey && !e.altKey) || (e.altKey && !e.ctrlKey && !e.shiftKey))) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.onOpenCodePalette();
+            return;
+          }
           const isMathShortcut =
             (e.ctrlKey && e.shiftKey && !e.altKey && key === "m") ||
             (e.altKey && !e.ctrlKey && !e.shiftKey && key === "m");
@@ -402,8 +715,9 @@ export class EditorBridge implements EditorBridgeHandle {
         true
       );
 
-      if (onOpenMathPalette) {
+      if (onOpenMathPalette || this.onOpenCodePalette) {
         try {
+          let codeButton: HTMLButtonElement | undefined;
           let button: HTMLButtonElement | undefined;
           let observer: MutationObserver | undefined;
           let syncingToolbar = false;
@@ -412,7 +726,7 @@ export class EditorBridge implements EditorBridgeHandle {
             const elStyle = iframeWin.getComputedStyle?.(el);
             return elStyle?.display !== "none" && elStyle?.visibility !== "hidden";
           };
-          const bindButton = (btn: HTMLButtonElement) => {
+          const bindButton = (btn: HTMLButtonElement, isCode = false) => {
             scope.addDom(btn);
             const consume = (e: Event) => {
               e.preventDefault();
@@ -426,12 +740,43 @@ export class EditorBridge implements EditorBridgeHandle {
               const frame = getFrameRect();
               const x = frame?.left ?? 0;
               const y = frame?.top ?? 0;
-              onOpenMathPalette({
+              const open = isCode ? this.onOpenCodePalette : onOpenMathPalette;
+              if (isCode && codeReadOnly()) return;
+              open?.({
                 left: x + rect.left, right: x + rect.right,
                 top: y + rect.top, bottom: y + rect.bottom,
                 width: rect.width, height: rect.height,
               } as DOMRect);
             });
+            return btn;
+          };
+          const createButton = (code: boolean) => {
+            const btn = bindButton(iframeDoc.createElement("button"), code);
+            const kind = code ? "code" : "math";
+            btn.type = "button";
+            btn.className = "toolbar-button zsn-editor-" + kind + "-btn";
+            btn.setAttribute("data-zsn-editor-" + kind + "-btn", "true");
+            btn.title = code ? "插入/编辑代码块 (Alt+K / Ctrl+Shift+K)" : "插入行内/块级 LaTeX 公式 (Alt+M / Ctrl+Shift+M)";
+            btn.setAttribute("aria-label", code ? "插入代码块" : "插入公式");
+            const svg = iframeDoc.createElementNS(SVG_NS, "svg");
+            svg.setAttribute("width", "20");
+            svg.setAttribute("height", "20");
+            svg.setAttribute("viewBox", "0 0 20 20");
+            svg.setAttribute("fill", "none");
+            svg.setAttribute("aria-hidden", "true");
+            const paths = code
+              ? ["M7.5 6.2 3.4 10l4.1 3.8", "M12.5 6.2 16.6 10l-4.1 3.8", "M11.2 4.4 8.8 15.6"]
+              : ["M15.2 5.2V3.2H4.8L10.6 10L4.8 16.8H15.2V14.8"];
+            for (const d of paths) {
+              const path = iframeDoc.createElementNS(SVG_NS, "path");
+              path.setAttribute("d", d);
+              path.setAttribute("stroke", "currentColor");
+              path.setAttribute("stroke-width", "1.45");
+              path.setAttribute("stroke-linecap", "round");
+              path.setAttribute("stroke-linejoin", "round");
+              svg.appendChild(path);
+            }
+            btn.appendChild(svg);
             return btn;
           };
           const syncToolbarMathButton = () => {
@@ -462,44 +807,26 @@ export class EditorBridge implements EditorBridgeHandle {
                 button = bindButton(existing);
               }
               if (this.readOnly) {
+                codeButton?.remove();
                 if (button) button.hidden = true;
                 return;
               }
-              if (!button) {
-                button = bindButton(iframeDoc.createElement("button"));
-                button.type = "button";
-                button.className = "toolbar-button zsn-editor-math-btn";
-                button.setAttribute("data-zsn-editor-math-btn", "true");
-                button.title = "插入行内/块级 LaTeX 公式 (Alt+M / Ctrl+Shift+M)";
-                button.setAttribute("aria-label", "插入公式");
-                const svg = iframeDoc.createElementNS(SVG_NS, "svg");
-                svg.setAttribute("width", "20");
-                svg.setAttribute("height", "20");
-                svg.setAttribute("viewBox", "0 0 20 20");
-                svg.setAttribute("fill", "none");
-                svg.setAttribute("aria-hidden", "true");
-                const path = iframeDoc.createElementNS(SVG_NS, "path");
-                path.setAttribute("d", "M15.2 5.2V3.2H4.8L10.6 10L4.8 16.8H15.2V14.8");
-                path.setAttribute("stroke", "currentColor");
-                path.setAttribute("stroke-width", "1.45");
-                path.setAttribute("stroke-linecap", "round");
-                path.setAttribute("stroke-linejoin", "round");
-                svg.appendChild(path);
-                button.appendChild(svg);
-              }
-              button.hidden = false;
+              if (!button && onOpenMathPalette) button = createButton(false);
+              if (button) button.hidden = false;
               if (middle) {
-                const middleChildren = Array.from(middle.children).filter(el =>
-                  el !== button && isVisible(el as HTMLElement));
-                const searchAnchor = middleChildren.length >= 2 ? middleChildren.at(-1) : null;
-                if (searchAnchor) {
-                  if (button.parentElement !== middle || button.nextElementSibling !== searchAnchor) {
-                    searchAnchor.before(button);
-                  }
-                } else if (button.parentElement !== middle || middle.lastElementChild !== button) {
-                  middle.appendChild(button);
+                if (!codeButton && this.onOpenCodePalette && !codeReadOnly()) codeButton = createButton(true);
+                const children = Array.from(middle.children).filter(el =>
+                  el !== button && el !== codeButton && isVisible(el as HTMLElement));
+                let anchor = children.length >= 2 ? children.at(-1) : undefined;
+                for (const btn of [codeButton, button]) {
+                  if (!btn) continue;
+                  if (anchor) {
+                    if (btn.nextElementSibling !== anchor) anchor.before(btn);
+                  } else if (middle.lastElementChild !== btn) middle.appendChild(btn);
+                  anchor = btn;
                 }
-              } else {
+              } else if (button) {
+                codeButton?.remove();
                 const start = toolbar.querySelector<HTMLElement>(".start");
                 if (start && isVisible(start)) {
                   if (start.lastElementChild !== button) start.appendChild(button);
@@ -532,8 +859,9 @@ export class EditorBridge implements EditorBridgeHandle {
           env.Zotero?.logError?.(error);
         }
       }
+      this.completeReady(inst);
     } catch {
-      // Ignore detached editor frames.
+      if (generation === this.mountGeneration) this.completeReady(null);
     }
   }
 
@@ -575,11 +903,17 @@ export class EditorBridge implements EditorBridgeHandle {
   }
 
   unmount() {
+    this.resetMount();
+    this.onClickNoteLink = undefined;
+    this.onFocusPane = undefined;
+    this.cancelImageEdit();
+    this.onEditImage = undefined;
     this.cancelMathEdit();
-    this.mathGeneration++;
+    this.editorGeneration++;
     this.onEditMathFormula = undefined;
-    this.iframeCleanup?.runAll();
-    this.iframeCleanup = null;
+    this.cancelCodeEdit();
+    this.onOpenCodePalette = this.enhancedCodeCallback = undefined;
+    this.onEditCodeBlock = undefined;
     this.enhancedIframeWin = null;
     this.enhancedIframeDoc = null;
     this.enhancedCallback = undefined;
@@ -591,6 +925,68 @@ export class EditorBridge implements EditorBridgeHandle {
       this.editor = this.item = null;
       try { editor.destroy?.(); } finally { editor.remove(); }
     }
+  }
+
+  cancelImageEdit(token?: string) {
+    if (token === undefined || token === this.activeImageEdit?.token) this.activeImageEdit = undefined;
+  }
+
+  async replaceImage(token: string, pngBytes: Uint8Array): Promise<InsertResult> {
+    const edit = this.activeImageEdit;
+    if (!edit || edit.token !== token) {
+      return { ok: false, method: "failed", message: "图片编辑已失效，请重新双击图片" };
+    }
+    const result = await replaceNoteImage({
+      ...edit.target,
+      isCurrent: () => edit === this.activeImageEdit && edit.generation === this.editorGeneration &&
+        edit.noteKey === this.getActiveNoteStableKey() && edit.target.isCurrent(),
+    }, pngBytes);
+    if (result.ok) {
+      this.cancelImageEdit(token);
+      result.noteStableKey = edit.noteKey;
+    }
+    return result;
+  }
+
+  cancelCodeEdit(token?: string) {
+    if (token === undefined || this.activeCodeEdit?.token === token) this.activeCodeEdit = undefined;
+  }
+
+  async insertCodeBlock(code: string, language: string, targetStableKey?: StableItemKey): Promise<InsertResult> {
+    if (!code.trim()) return { ok: false, method: "failed", message: "请输入代码" };
+    const block = highlightCodeToZoteroNoteHtml(code, language);
+    const result = await this.writeHtml(block.html, targetStableKey, { kind: "code" });
+    if (result.ok && result.noteStableKey) saveCodeLanguage(result.noteStableKey, block);
+    return result;
+  }
+
+  async replaceCodeBlock(token: string, code: string, language: string): Promise<InsertResult> {
+    const edit = this.activeCodeEdit;
+    const stale = (): InsertResult => {
+      this.cancelCodeEdit(token);
+      return { ok: false, method: "failed", message: "代码块已变化，请重新双击编辑" };
+    };
+    if (!edit || edit.token !== token) return stale();
+    if (!code.trim()) return { ok: false, method: "failed", message: "请输入代码" };
+    const { document: doc, element, root, noteKey } = edit;
+    const inst = this.editor?.getCurrentInstance?.();
+    const win = inst?._iframeWindow;
+    const valid = () => this.activeCodeEdit === edit && edit.generation === this.editorGeneration &&
+      noteKey === this.getActiveNoteStableKey() && !this.readOnly && !this.item?.deleted && this.item?.isEditable?.() &&
+      inst === this.editor?.getCurrentInstance?.() && !inst?._destroyed && !inst?._readOnly && win?.document === doc &&
+      (inst._item?.id == null || inst._item.id === this.item.id) && element.isConnected &&
+      element.ownerDocument === doc && root.contains(element) && root === doc.querySelector(".ProseMirror") &&
+      element.textContent === edit.original;
+    if (!valid()) return stale();
+    inst.focus?.();
+    root.focus();
+    if (!valid()) return stale();
+    const block = highlightCodeToZoteroNoteHtml(code, language);
+    const result = replaceCodeBlockInDom(doc, win, root, element, block.html);
+    if (!result.ok) return { ok: false, method: "failed", message: result.reason ?? "无法更新代码块" };
+    this.cancelCodeEdit(token);
+    saveCodeLanguage(noteKey, block);
+    return { ok: true, method: "editor-postmessage", noteStableKey: noteKey, message: "已更新代码块" };
   }
 
   cancelMathEdit(token?: string) {
@@ -610,7 +1006,7 @@ export class EditorBridge implements EditorBridgeHandle {
     const { document: doc, element, root, noteKey } = edit;
     const inst = this.editor?.getCurrentInstance?.();
     const win = inst?._iframeWindow;
-    const valid = () => this.activeMathEdit === edit && edit.generation === this.mathGeneration &&
+    const valid = () => this.activeMathEdit === edit && edit.generation === this.editorGeneration &&
       noteKey === this.getActiveNoteStableKey() && !this.readOnly && this.item?.isEditable?.() &&
       inst === this.editor?.getCurrentInstance?.() && !inst?._destroyed && win?.document === doc &&
       (inst._item?.id == null || inst._item.id === this.item.id) &&
@@ -647,6 +1043,7 @@ export class EditorBridge implements EditorBridgeHandle {
   private async writeHtml(
     html: string, target: string | undefined,
     source:
+      | { kind: "code" }
       | { kind: "capture"; hash: string }
       | { kind: "math"; displayMode: boolean }
       | { kind: "link"; selectedText: string; annotation: PdfLinkAnnotation }
@@ -766,7 +1163,7 @@ export class EditorBridge implements EditorBridgeHandle {
       } else {
         const old = item.getNote();
         // Formula markup is already escaped and must retain its exact TeX delimiters.
-        const block = source.kind === "math" ? html : sanitizeHtmlForZotero(html).html.trim();
+        const block = source.kind === "math" || source.kind === "code" ? html : sanitizeHtmlForZotero(html).html.trim();
         if (typeof old !== "string" || !old.trim() || old.includes("\0") ||
             /<[^>]*$/.test(old) || !block)
           return fail("无法安全追加到空白或损坏的笔记");
@@ -783,6 +1180,7 @@ export class EditorBridge implements EditorBridgeHandle {
       if (source.kind === "capture") guard.record(key, source.hash);
       const message = source.kind === "capture" ? "已写入笔记"
         : source.kind === "link" ? "已链接原文"
+        : source.kind === "code" ? "已插入代码块"
         : source.displayMode ? "已插入块级公式" : "已插入行内公式";
       return { ok: true, method, noteStableKey: key, message };
     } catch (error) {
