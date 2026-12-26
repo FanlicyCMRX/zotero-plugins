@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" fill="none">
+  <defs>
+    <linearGradient id="zsn-stroke" x1="16" y1="18" x2="80" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="zsn-fill" x1="18" y1="20" x2="40" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.20"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Crisp light backdrop so the icon stays legible on Zotero's blue selection highlight -->
+  <rect x="14" y="18" width="68" height="60" rx="14" fill="#FFFFFF" fill-opacity="0.94"/>
+
+  <!-- Soft tinted left companion note column -->
+  <path d="M16 30C16 23.3726 21.3726 18 28 18H40V78H28C21.3726 78 16 72.6274 16 66V30Z" fill="url(#zsn-fill)"/>
+
+  <!-- Clean minimalist folio frame -->
+  <rect x="14" y="18" width="68" height="60" rx="14" stroke="url(#zsn-stroke)" stroke-width="5.5"/>
+
+  <!-- Architectural spine divider -->
+  <path d="M40 19.5V76.5" stroke="url(#zsn-stroke)" stroke-width="5" stroke-linecap="round"/>
+
+  <!-- Two restrained note-line cues inside left column -->
+  <path d="M24.5 38H30.5M24.5 50H30.5" stroke="url(#zsn-stroke)" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Quiet asymmetric page cue on right -->
+  <path d="M51 42H69M51 54H62" stroke="#64748B" stroke-width="4.5" stroke-linecap="round"/>
+</svg>

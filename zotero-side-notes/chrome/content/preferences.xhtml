@@ -1,0 +1,88 @@
+<vbox id="zsn-prefpane" xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+      xmlns:html="http://www.w3.org/1999/xhtml"
+      onload="Zotero.SideNotes &amp;&amp; Zotero.SideNotes.initPrefsPane(document)">
+  <html:div class="zsn-pref-root">
+    <html:div class="zsn-pref-subtitle">左侧原生伴读笔记栏 · 浮空窗口、原文链接与双向 AI 联动设置（更改即时生效）</html:div>
+
+    <html:section class="zsn-pref-card">
+      <html:h3 class="zsn-pref-section-title">窗口与浮空模式</html:h3>
+
+      <html:label class="zsn-pref-row zsn-pref-check-row">
+        <html:input id="zsn-pref-always-on-top" type="checkbox" />
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">浮空窗口保持置顶于 Zotero 上方（常置顶模式）</html:span>
+          <html:span class="zsn-pref-desc">开启时点击 PDF 或右侧 AI 不会收起浮空笔记窗；关闭后点击外部区域自动收起。</html:span>
+        </html:span>
+      </html:label>
+
+      <html:label class="zsn-pref-row zsn-pref-check-row">
+        <html:input id="zsn-pref-snap-to-dock" type="checkbox" />
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">拖至左侧边缘时自动吸附回侧栏</html:span>
+          <html:span class="zsn-pref-desc">按住浮空笔记顶栏拖向左边缘时显示吸附预览，松手即恢复左侧停靠模式。</html:span>
+        </html:span>
+      </html:label>
+
+      <html:div class="zsn-pref-row zsn-pref-select-row">
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">默认显示形态</html:span>
+          <html:span class="zsn-pref-desc">点击一键切换停靠栏或浮空窗口，也可按住笔记顶栏拖动切换。</html:span>
+        </html:span>
+        <html:div id="zsn-pref-floating-default" class="zsn-pref-segment" role="radiogroup">
+          <html:button id="zsn-pref-floating-docked" type="button" class="zsn-pref-seg-btn" data-value="docked">左侧停靠栏</html:button>
+          <html:button id="zsn-pref-floating-float" type="button" class="zsn-pref-seg-btn" data-value="floating">浮空窗口</html:button>
+        </html:div>
+      </html:div>
+
+      <html:div class="zsn-pref-row zsn-pref-action-row">
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">窗口位置与尺寸</html:span>
+          <html:span class="zsn-pref-desc">恢复默认侧栏宽度、目录高度与浮空窗口坐标。</html:span>
+        </html:span>
+        <html:div class="zsn-pref-action-group">
+          <html:span id="zsn-pref-reset-status" class="zsn-pref-status"></html:span>
+          <html:button id="zsn-pref-reset-layout" type="button" class="zsn-pref-btn">恢复默认布局</html:button>
+        </html:div>
+      </html:div>
+    </html:section>
+
+    <html:section class="zsn-pref-card">
+      <html:h3 class="zsn-pref-section-title">公式、原文链接与 AI 联动</html:h3>
+
+      <html:div class="zsn-pref-row zsn-pref-select-row">
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">浮动公式助手默认模式</html:span>
+          <html:span class="zsn-pref-desc">打开 ∑ 浮动公式面板时的默认公式类型。</html:span>
+        </html:span>
+        <html:div id="zsn-pref-math-display" class="zsn-pref-segment" role="radiogroup">
+          <html:button id="zsn-pref-math-inline" type="button" class="zsn-pref-seg-btn" data-value="inline">行内 $</html:button>
+          <html:button id="zsn-pref-math-block" type="button" class="zsn-pref-seg-btn" data-value="block">块级 $$</html:button>
+        </html:div>
+      </html:div>
+
+      <html:label class="zsn-pref-row zsn-pref-check-row">
+        <html:input id="zsn-pref-note-link" type="checkbox" />
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">笔记划词显示「链接原文」浮动按钮</html:span>
+          <html:span class="zsn-pref-desc">选中总结文字后一键生成原生跳转链接：PDF 未划词时链接当前 PDF 页，已划词时精准定位选中段落。</html:span>
+        </html:span>
+      </html:label>
+
+      <html:label class="zsn-pref-row zsn-pref-check-row">
+        <html:input id="zsn-pref-note-to-ai" type="checkbox" />
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">左侧笔记划词自动同步到右侧 Awesome GPT</html:span>
+          <html:span class="zsn-pref-desc">在笔记中选中文字（按住 Alt 可多段累加）自动附带到右侧 AI 提问区。</html:span>
+        </html:span>
+      </html:label>
+
+      <html:label class="zsn-pref-row zsn-pref-check-row">
+        <html:input id="zsn-pref-ai-capture" type="checkbox" />
+        <html:span class="zsn-pref-row-body">
+          <html:span class="zsn-pref-label">右侧 AI 回答支持一键写入与划词写入笔记</html:span>
+          <html:span class="zsn-pref-desc">在 Awesome GPT 回答和划词工具栏中提供「写入笔记」入口。</html:span>
+        </html:span>
+      </html:label>
+    </html:section>
+  </html:div>
+</vbox>

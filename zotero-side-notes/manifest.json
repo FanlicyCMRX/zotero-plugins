@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "Zotero Side Notes",
+  "version": "0.6.1",
+  "description": "左侧原生伴读笔记栏（兼容 Better Notes）+ 右侧 AI 回答一键写入，卸载 100% 无损。",
+  "author": "FanlicyCMRX",
+  "homepage_url": "https://github.com/FanlicyCMRX/zotero-plugins/tree/main/zotero-side-notes",
+  "icons": {
+    "48": "chrome/content/icons/icon.svg",
+    "96": "chrome/content/icons/icon.svg"
+  },
+  "applications": {
+    "zotero": {
+      "id": "zotero-side-notes@fanlicycmrx.github.io",
+      "update_url": "https://raw.githubusercontent.com/FanlicyCMRX/zotero-plugins/main/zotero-side-notes/update.json",
+      "strict_min_version": "7.0",
+      "strict_max_version": "11.*"
+    }
+  }
+}
