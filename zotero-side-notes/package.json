@@ -1,7 +1,7 @@
 {
   "name": "zotero-side-notes",
   "version": "0.6.2",
-  "description": "Left-side native Zotero & Better Notes companion pane with one-click AI capture for Zotero 7–10.",
+  "description": "Left-side native companion note workspace for Zotero 7–10 with floating dock, bidirectional AI sync, visual LaTeX equation editing, and PDF source linking.",
   "author": "FanlicyCMRX",
   "license": "MIT",
   "repository": {
