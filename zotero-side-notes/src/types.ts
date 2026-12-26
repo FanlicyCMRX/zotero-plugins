@@ -155,6 +155,7 @@ export interface PaneViewState {
   pinMode: boolean;
   notes: NoteSummary[];
   activeNoteStableKey: StableItemKey | null;
+  activeNoteEditable?: boolean;
   hasBetterNotesMain: boolean;
   betterNotesMainKey: StableItemKey | null;
   expandedFolder: string | null;
@@ -237,6 +238,14 @@ export interface NoteSelectionOptions {
   suppressPdfLink?: boolean;
 }
 
+export interface MathEditSession {
+  token: string;
+  noteKey: StableItemKey;
+  latex: string;
+  displayMode: boolean;
+  canChangeDisplayMode: boolean;
+}
+
 export interface EditorMountOptions {
   doc: Document;
   hostEl: HTMLElement;
@@ -244,6 +253,8 @@ export interface EditorMountOptions {
   tabID: string;
   readOnly?: boolean;
   onNoteSelectionChange?: (selectedText: string | null, options?: NoteSelectionOptions) => void;
+  onOpenMathPalette?: (anchorRect?: DOMRect | null) => void;
+  onEditMathFormula?: (session: MathEditSession, anchorRect?: DOMRect | null) => void;
 }
 
 export interface MathSymbolItem {
@@ -274,6 +285,8 @@ export interface MathStructureCategory {
 
 export interface MathPaletteCallbacks {
   onInsertFormula: (latex: string, displayMode: boolean) => Promise<boolean>;
+  onReplaceFormula?: (token: string, latex: string, displayMode: boolean) => Promise<boolean>;
+  onCancelEdit?: (token: string) => void;
   onInsertNativeBlank: () => Promise<boolean>;
 }
 
@@ -287,6 +300,7 @@ export interface FloatRect {
 export interface MathPaletteHandle {
   toggle: (anchorRect?: DOMRect | null) => void;
   open: (anchorRect?: DOMRect | null) => void;
+  openEdit: (session: MathEditSession, anchorRect?: DOMRect | null) => void;
   close: () => void;
   isOpen: () => boolean;
   setDefaultDisplayMode: (displayMode: boolean) => void;
@@ -309,6 +323,12 @@ export interface EditorBridgeHandle {
     displayMode: boolean,
     targetStableKey?: StableItemKey
   ) => Promise<InsertResult>;
+  replaceMathFormula: (
+    token: string,
+    latex: string,
+    displayMode: boolean
+  ) => Promise<InsertResult>;
+  cancelMathEdit: (token?: string) => void;
   linkSelectionToPdf: (
     selectedText: string,
     annotation: PdfLinkAnnotation,

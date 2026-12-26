@@ -118,7 +118,7 @@ export const MATH_STRUCTURE_CATEGORIES: readonly MathStructureCategory[] = [
     items: [
       { preview: "x/y", label: "普通分式", template: "\\frac{$1}{$2}" },
       { preview: "X/Y", label: "展示分式", template: "\\dfrac{$1}{$2}" },
-      { preview: "⁽ˣ⁾⁄ᵧ", label: "行内分式", template: "\\tfrac{$1}{$2}" },
+      { preview: "x⁄y", label: "行内分式", template: "\\tfrac{$1}{$2}" },
       { preview: "∂y/∂x", label: "偏导数", template: "\\frac{\\partial $1}{\\partial $2}" },
       { preview: "dy/dx", label: "导数", template: "\\frac{d$1}{d$2}" },
     ],
@@ -167,7 +167,7 @@ export const MATH_STRUCTURE_CATEGORIES: readonly MathStructureCategory[] = [
       { preview: "{x}", label: "花括号", template: "\\left\\{ $1 \\right\\}" },
       { preview: "|x|", label: "绝对值", template: "\\left| $1 \\right|" },
       { preview: "‖x‖", label: "范数", template: "\\left\\| $1 \\right\\|" },
-      { preview: "⎨", label: "分段函数", template: "\\begin{cases} $1 & x > 0 \\\\ $2 & x \\le 0 \\end{cases}", preferDisplay: true },
+      { preview: "{⋮", label: "分段函数", template: "\\begin{cases} $1 & x > 0 \\\\ $2 & x \\le 0 \\end{cases}", preferDisplay: true },
     ],
   },
   {
@@ -244,10 +244,18 @@ export function applyMathTemplate(
   };
 }
 
+export function normalizeMathLatex(raw: string): string {
+  const body = raw.trim();
+  for (const [open, close] of [["$$", "$$"], ["$", "$"], ["\\[", "\\]"], ["\\(", "\\)"]]) {
+    if (body.length >= open.length + close.length && body.startsWith(open) && body.endsWith(close)) {
+      return body.slice(open.length, -close.length).trim();
+    }
+  }
+  return body;
+}
+
 export function buildMathNoteHtml(latex: string, displayMode: boolean): string {
-  let body = latex.trim();
-  if (body.startsWith("$$") && body.endsWith("$$")) body = body.slice(2, -2).trim();
-  else if (body.startsWith("$") && body.endsWith("$")) body = body.slice(1, -1).trim();
+  const body = normalizeMathLatex(latex);
   if (!body) return "";
   const escaped = body.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   return displayMode

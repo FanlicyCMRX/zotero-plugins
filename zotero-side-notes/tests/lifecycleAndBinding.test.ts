@@ -380,6 +380,230 @@ test("companion iframe hides Better Notes toggle and removes style and shortcuts
   assert.equal(shortcut(false), true);
 });
 
+function mathToolbarFixture() {
+  const body = createFakeEl("body");
+  const parent = body.appendChild(createFakeEl("div"));
+  const observed = new Map<any, MutationObserverInit>();
+  let notify: () => void;
+  const makeToolbar = () => {
+    const toolbar = createFakeEl("div");
+    toolbar.className = "editor-toolbar";
+    toolbar.prepend = (node: any) => toolbar.insertBefore(node, toolbar.children[0]);
+    Object.defineProperty(toolbar, "firstElementChild", { get: () => toolbar.children[0] });
+    const descendants = () => toolbar.children.flatMap((el: any) => [el, ...el.children]);
+    toolbar.querySelector = (selector: string) => selector === '[data-zsn-editor-math-btn="true"]'
+      ? descendants().find((el: any) => el.getAttribute("data-zsn-editor-math-btn") === "true")
+      : toolbar.children.find((el: any) => selector.split(", ").includes("." + el.className)) ?? null;
+    parent.replaceChildren(toolbar);
+    return toolbar;
+  };
+  const frame = Object.assign(new EventTarget(), {
+    document: {
+      body, head: createFakeEl("head"),
+      querySelector: (selector: string) => selector.split(",").map(s => body.querySelector(s.trim())).find(Boolean),
+      createElement(tag: string) {
+        const el = Object.assign(createFakeEl(tag), { style: {} });
+        return Object.defineProperty(el, "nextElementSibling", {
+          get() {
+            const siblings = el.parentElement?.children;
+            return siblings?.[siblings.indexOf(el) + 1] ?? null;
+          },
+        });
+      },
+      createElementNS: (_: string, tag: string) => createFakeEl(tag),
+    },
+    MutationObserver: class {
+      constructor(fn: () => void) { notify = fn; }
+      observe(target: any, options: MutationObserverInit) { observed.set(target, options); }
+      disconnect() { observed.clear(); }
+    },
+  });
+  const instance = { _iframeWindow: frame };
+  const editor = Object.assign(createFakeEl("note-editor"), {
+    ownerDocument: { defaultView: { MutationObserver: frame.MutationObserver } },
+    _iframe: { getBoundingClientRect: () => ({ left: 125, top: 64 }) },
+    getCurrentInstance: () => instance,
+    saveSync() {},
+  });
+  const bridge = new EditorBridge();
+  const opened: unknown[] = [];
+  const options = {
+    doc: { createXULElement: () => editor } as unknown as Document,
+    hostEl: createFakeEl("div"), tabID: "tab",
+    noteItem: { id: 123, isEditable: () => true },
+    onOpenMathPalette: (rect?: DOMRect | null) => { opened.push(rect); },
+  };
+  return {
+    bridge, body, parent, observed, opened, makeToolbar, frame, editor, options,
+    mount: (readOnly = false) => bridge.mountNote({ ...options, readOnly }),
+    mutate(target: any) {
+      assert.ok(observed.get(target)?.childList);
+      notify();
+    },
+  };
+}
+
+function nativeMathToolbar(f: ReturnType<typeof mathToolbarFixture>) {
+  const toolbar = f.makeToolbar();
+  toolbar.className = "toolbar";
+  toolbar.setAttribute("role", "toolbar");
+  const [start, middle, end] = ["start", "middle", "end"].map(name => {
+    const group = toolbar.appendChild(createFakeEl("div"));
+    group.className = name;
+    Object.defineProperty(group, "lastElementChild", { get: () => group.children.at(-1) });
+    return group;
+  });
+  start.appendChild(createFakeEl("button")).className = "bn-menu";
+  const citation = middle.appendChild(createFakeEl("button"));
+  const search = middle.appendChild(createFakeEl("button"));
+  search.before = (node: any) => {
+    node.remove();
+    middle.insertBefore(node, search);
+  };
+  middle.appendChild(createFakeEl("button")).hidden = true;
+  return { toolbar, start, middle, end, citation, search };
+}
+
+test("native Sigma stays between Citation and Search across middle group rerenders", async () => {
+  const f = mathToolbarFixture();
+  const { toolbar, start, middle, end, citation, search } = nativeMathToolbar(f);
+  await f.mount();
+  const math = toolbar.querySelector('[data-zsn-editor-math-btn="true"]');
+  assert.ok(math);
+  assert.equal(math.className, "toolbar-button zsn-editor-math-btn");
+  assert.equal(math.style.marginInlineStart, undefined);
+  assert.equal(math.parentElement, middle);
+  assert.equal(middle.children[0], citation);
+  assert.equal(middle.children[1], math);
+  assert.equal(math.nextElementSibling, search);
+  assert.equal(start.children.length, 1);
+  assert.equal(end.children.length, 0);
+  assert.equal(f.observed.has(start), false);
+  assert.equal(f.observed.size, 3);
+  const svg = math.children[0];
+  assert.equal(svg.getAttribute("width"), "20");
+  assert.equal(svg.getAttribute("height"), "20");
+  assert.equal(svg.getAttribute("viewBox"), "0 0 20 20");
+  assert.equal(svg.children[0].getAttribute("d"), "M15.2 5.2V3.2H4.8L10.6 10L4.8 16.8H15.2V14.8");
+  assert.equal(svg.children[0].getAttribute("stroke-width"), "1.45");
+  const css = f.frame.document.head.children[0].textContent;
+  assert.match(css, /flex-wrap: nowrap !important/);
+  assert.match(css, /@media \(max-width: 360px\)/);
+  f.mutate(middle);
+  assert.equal(middle.children.length, 4);
+  middle.replaceChildren(citation);
+  f.mutate(middle);
+  assert.equal(middle.lastElementChild, math);
+  middle.appendChild(search);
+  f.mutate(middle);
+  assert.equal(math.nextElementSibling, search);
+  await f.mount(true);
+  assert.equal(math.hidden, true);
+  await f.mount(false);
+  assert.equal(math.hidden, false);
+  const replacement = nativeMathToolbar(f);
+  f.mutate(f.parent);
+  assert.equal(f.observed.has(middle), false);
+  assert.equal(math.parentElement, replacement.middle);
+  assert.equal(math.nextElementSibling, replacement.search);
+  f.bridge.unmount();
+  assert.equal(math.parentElement, null);
+});
+
+test("unprivileged iframe MutationObserver failure never blocks note selection sync or math button", async () => {
+  const f = mathToolbarFixture();
+  const toolbar = f.makeToolbar();
+  toolbar.className = "toolbar";
+  toolbar.setAttribute("role", "toolbar");
+  const start = toolbar.appendChild(createFakeEl("div"));
+  start.className = "start";
+  // Simulate Firefox Gecko XrayWrapper throwing on new iframeWin.MutationObserver(chromeCallback)
+  let selectionAttached = false;
+  const docTarget = new EventTarget();
+  Object.assign(f.frame.document as any, {
+    addEventListener(type: string, fn: any, opts: any) {
+      if (type === "selectionchange") selectionAttached = true;
+      return docTarget.addEventListener(type, fn, opts);
+    },
+    removeEventListener(type: string, fn: any, opts: any) {
+      return docTarget.removeEventListener(type, fn, opts);
+    },
+  });
+  let chromeObserverUsed = false;
+  f.editor.ownerDocument = {
+    defaultView: {
+      MutationObserver: class {
+        constructor() { chromeObserverUsed = true; }
+        observe() {}
+        disconnect() {}
+      },
+    },
+  };
+  (f.frame as any).MutationObserver = class {
+    constructor() { throw new Error("Permission denied to pass object to exported function"); }
+    observe() {}
+    disconnect() {}
+  };
+  await f.bridge.mountNote({
+    ...f.options,
+    onNoteSelectionChange: () => {},
+  });
+  await Promise.resolve();
+  assert.equal(selectionAttached, true);
+  assert.equal(chromeObserverUsed, true);
+  assert.ok(toolbar.querySelector('[data-zsn-editor-math-btn="true"]'));
+  f.bridge.unmount();
+});
+
+test("middle math button preserves caret and translates its rect", async () => {
+  const f = mathToolbarFixture();
+  const { toolbar, middle, search } = nativeMathToolbar(f);
+  await f.mount();
+  const button = toolbar.querySelector('[data-zsn-editor-math-btn="true"]');
+  assert.ok(button);
+  assert.equal(button.nextElementSibling, search);
+  assert.equal(button.children[0].tagName, "SVG");
+  button.getBoundingClientRect = () => ({ left: 12, top: 8, right: 40, bottom: 36, width: 28, height: 28 });
+  assert.equal(button.dispatchEvent(new Event("mousedown", { cancelable: true })), false);
+  assert.equal(button.dispatchEvent(new Event("click", { cancelable: true })), false);
+  assert.deepEqual(f.opened, [{ left: 137, top: 72, right: 165, bottom: 100, width: 28, height: 28 }]);
+  f.mutate(middle);
+  assert.equal(middle.children.length, 4);
+  f.bridge.unmount();
+  assert.equal(button.parentElement, null);
+  assert.equal(f.observed.size, 0);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(f.opened.length, 1);
+});
+
+test("late native toolbar prepends math, resyncs read-only and recovers from React replacement", async () => {
+  const f = mathToolbarFixture();
+  await f.mount();
+  assert.equal(f.observed.get(f.body)?.subtree, true);
+  const toolbar = f.makeToolbar();
+  toolbar.appendChild(createFakeEl("button"));
+  f.mutate(f.body);
+  assert.equal(f.observed.has(f.body), false);
+  assert.ok([...f.observed.values()].every(options => !options.subtree));
+  const button = toolbar.firstElementChild;
+  assert.equal(button.getAttribute("data-zsn-editor-math-btn"), "true");
+  await f.mount(true);
+  assert.equal(button.hidden, true);
+  await f.mount(false);
+  assert.equal(button.hidden, false);
+  toolbar.replaceChildren();
+  f.mutate(toolbar);
+  assert.equal(toolbar.firstElementChild, button);
+  const replacement = f.makeToolbar();
+  f.mutate(f.parent);
+  assert.equal(replacement.firstElementChild, button);
+  assert.equal(f.observed.has(toolbar), false);
+  f.mutate(replacement);
+  assert.equal(replacement.children.length, 1);
+  f.bridge.unmount();
+  assert.equal(replacement.children.length, 0);
+});
+
 test("native editor is the sole writer and repeated captures are skipped", async () => {
   const messages: unknown[] = [];
   const { bridge, calls } = await mount({ _initPromise: Promise.resolve(),

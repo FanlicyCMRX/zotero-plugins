@@ -4,6 +4,9 @@ import {
   applyMathTemplate, buildMathNoteHtml, MATH_STRUCTURE_CATEGORIES, MATH_SYMBOL_GROUPS,
 } from "../src/ui/mathCatalog";
 import { EditorBridge } from "../src/notes/editorBridge";
+import type { MathEditSession } from "../src/types";
+import { normalizeMathLatex } from "../src/ui/mathCatalog";
+import { readMathLatex, canChangeMathDisplayMode } from "../src/notes/mathNodeInteraction";
 import { trashNoteByKey } from "../src/pane/windowController";
 
 test("Word symbol groups and structure categories are complete", () => {
@@ -162,4 +165,337 @@ test("confirmed trash clears only matching bindings and restores them on failure
   assert.deepEqual(bindings(), {
     pinMode: false, pinnedNoteStableKey: null, perPaperBindings: { c: "1:OTHER" },
   });
+});
+
+test("math delimiters are stripped in matching pairs only", () => {
+  for (const input of [" x ", "$ x $", "$$ x $$", "\\[ x \\]", "\\( x \\)"]) {
+    assert.equal(normalizeMathLatex(input), "x");
+    assert.equal(buildMathNoteHtml(input, false), '<span class="math">$x$</span>');
+  }
+  for (const input of ["$x", "\\(x\\]", "x$"]) assert.equal(normalizeMathLatex(input), input);
+});
+
+// Node's test runner has no DOM. Model the node, range and capture APIs used by the bridge.
+async function mathFrame(display = false, readOnly = false) {
+  const { item } = fixture();
+  class Part {
+    parentNode: Part | null = null;
+    childNodes: Part[] = [];
+    attrs = new Map<string, string>();
+    className = "";
+    data = "";
+    constructor(public localName: string) {}
+    get ownerDocument(): any { return doc; }
+    get nodeType() { return this.localName === "#text" ? 3 : 1; }
+    get length() { return this.data.length; }
+    get textContent(): string { return this.data + this.childNodes.map(c => c.textContent).join(""); }
+    set textContent(text: string) { this.data = text; }
+    deleteData(start: number, count: number) { this.data = this.data.slice(0, start) + this.data.slice(start + count); }
+    get parentElement() { return this.parentNode; }
+    get index(): number { return this.parentNode!.childNodes.indexOf(this); }
+    get previousSibling(): Part | null { return this.parentNode?.childNodes[this.index - 1] ?? null; }
+    get previousElementSibling() { return this.previousSibling; }
+    get nextElementSibling(): Part | null { return this.parentNode?.childNodes[this.index + 1] ?? null; }
+    get isConnected(): boolean { return root.contains(this); }
+    get classList() { return { contains: (name: string) => this.className.split(" ").includes(name) }; }
+    setAttribute(name: string, value: string) { this.attrs.set(name, value); }
+    getAttribute(name: string) { return this.attrs.get(name) ?? null; }
+    hasAttribute(name: string) { return this.attrs.has(name); }
+    contains(node: Part | null): boolean { return node === this || !!node?.parentNode && this.contains(node.parentNode); }
+    matches(selector: string): boolean {
+      return selector.split(",").some(s => {
+        if (s === 'annotation[encoding="application/x-tex"]') return this.localName === "annotation" && this.attrs.get("encoding") === "application/x-tex";
+        if (s === "img:not(.ProseMirror-separator)") return this.localName === "img" && !this.matches(".ProseMirror-separator");
+        if (s.startsWith("[")) return this.attrs.has(s.slice(1, -1));
+        const [tag, cls] = s.split(".");
+        return (!tag || tag === this.localName) && (!cls || this.classList.contains(cls));
+      });
+    }
+    closest(s: string): Part | null { return this.matches(s) ? this : this.parentNode?.closest(s) ?? null; }
+    querySelectorAll(s: string): Part[] {
+      return this.childNodes.flatMap(c => [...(c.matches(s) ? [c] : []), ...c.querySelectorAll(s)]);
+    }
+    querySelector(s: string) { return this.querySelectorAll(s)[0] ?? null; }
+    appendChild(node: Part) {
+      const children = node.localName === "#fragment" ? node.childNodes : [node];
+      for (const c of children) { this.childNodes.push(c); c.parentNode = this; }
+      return node;
+    }
+    add(tag: string, text = "", cls = "") {
+      const node = this.appendChild(new Part(tag));
+      node.data = text;
+      node.className = cls;
+      return node;
+    }
+    remove() { this.parentNode?.childNodes.splice(this.index, 1); this.parentNode = null; }
+    replaceWith(node: Part) {
+      const nodes = node.localName === "#fragment" ? node.childNodes : [node];
+      this.parentNode!.childNodes.splice(this.index, 1, ...nodes);
+      for (const child of nodes) child.parentNode = this.parentNode;
+      this.parentNode = null;
+    }
+    cloneNode(deep = false): Part {
+      const copy = new Part(this.localName);
+      copy.className = this.className;
+      copy.data = this.data;
+      if (deep) for (const child of this.childNodes) copy.appendChild(child.cloneNode(true));
+      return copy;
+    }
+    focus() { doc.activeElement = this; }
+    getBoundingClientRect() { return { left: 10, top: 20, width: 40, height: 15 }; }
+  }
+  const root = new Part("div");
+  root.className = "ProseMirror";
+  const p = display ? root : root.add("p");
+  if (!display) p.add("#text", "left");
+  const math = p.add(display ? "math-display" : "math-inline");
+  const render = math.add("span", "garbage", "math-render");
+  const annotation = render.add("annotation", "$x$");
+  annotation.setAttribute("encoding", "application/x-tex");
+  const src = math.add("span", "\\(y\\)", "math-src");
+  const following = display ? root.add("p") : p;
+  class Caret {
+    collapsed = true;
+    startContainer = following;
+    startOffset = 0;
+    end = 0;
+    setStart(node: Part, offset: number) { this.startContainer = node; this.startOffset = offset; }
+    setStartBefore(node: Part) { this.setStart(node.parentNode!, node.index); }
+    setStartAfter(node: Part) { this.setStart(node.parentNode!, node.index + 1); }
+    setEndBefore(node: Part) { this.end = node.index; }
+    selectNodeContents(node: Part) { this.setStart(node, 0); this.end = node.childNodes.length; }
+    collapse(start: boolean) { this.collapsed = true; if (!start) this.startOffset = this.end; }
+    cloneContents() {
+      const frag = new Part("#fragment");
+      for (const child of this.startContainer.childNodes.slice(this.startOffset, this.end)) frag.appendChild(child.cloneNode(true));
+      return frag;
+    }
+  }
+  let range = new Caret();
+  const selection = {
+    rangeCount: 1, get isCollapsed() { return range.collapsed; }, get anchorNode() { return range.startContainer; },
+    getRangeAt: () => range, removeAllRanges() {}, addRange(r: Caret) { range = r; },
+  };
+  const changes: unknown[] = [];
+  const doc = {
+    head: new Part("head"), activeElement: root, createElement: (tag: string) => new Part(tag),
+    querySelector: (selector: string) => root.matches(selector) ? root : null,
+    createRange: () => new Caret(), createDocumentFragment: () => new Part("#fragment"),
+    getSelection: () => selection, createEvent: (type: string) => ({
+      initEvent: (...args: unknown[]) => changes.push([type, ...args]),
+    }), dispatchEvent() {},
+  };
+  const win = Object.assign(new EventTarget(), { document: doc, getSelection: () => selection });
+  const host = { appendChild() {} };
+  let inst = { _iframeWindow: win, _item: item };
+  const editor = {
+    parentElement: host, getCurrentInstance: () => inst, setAttribute() {}, remove() {},
+    getBoundingClientRect: () => ({ left: 100, top: 200 }),
+    set item(value: typeof item) { inst = { ...inst, _item: value }; },
+  };
+  const bridge = new EditorBridge();
+  const edits: Array<MathEditSession & { rect?: DOMRect | null }> = [];
+  const mount = (noteItem = item, prefix = "") => bridge.mountNote({
+    doc: { createXULElement: () => editor } as any, hostEl: host as any,
+    noteItem, readOnly, tabID: "tab",
+    onEditMathFormula: (session, rect) => edits.push({ ...session, rect, latex: prefix + session.latex }),
+  });
+  await mount();
+  function fire(type: string, props = {}, target = type.startsWith("key") ? root : render) {
+    const event = Object.assign(new Event(type, { cancelable: true }), {
+      button: 0, detail: 1, clientX: 15, key: "Backspace", ...props,
+    });
+    Object.defineProperty(event, "target", { value: target });
+    let propagated = false;
+    const listener = () => { propagated = true; };
+    win.addEventListener(type, listener);
+    win.dispatchEvent(event);
+    win.removeEventListener(type, listener);
+    assert.equal(propagated, !event.defaultPrevented);
+    return event.defaultPrevented;
+  }
+  return { root, p, math, annotation, src, bridge, fire, edits, mount, item, following, changes, doc,
+    get range() { return range; } };
+}
+
+test("readMathLatex prefers active source, then annotation, source and data; never rendered text", async () => {
+  const f = await mathFrame();
+  const read = () => readMathLatex(f.math as unknown as Element);
+  assert.equal(read(), "x");
+  f.math.className = "ProseMirror-selectednode";
+  f.src.focus();
+  assert.equal(read(), "y");
+  f.root.focus();
+  f.annotation.remove();
+  assert.equal(read(), "y");
+  f.src.remove();
+  assert.equal(read(), null);
+  f.math.setAttribute("data-latex", "\\[z\\]");
+  assert.equal(read(), "z");
+});
+
+test("single click guards both halves, second press stays put, native source stays editable", async () => {
+  const f = await mathFrame();
+  assert.ok(f.fire("mousedown"));
+  assert.equal(f.range.startContainer, f.p);
+  assert.equal(f.range.startOffset, 1);
+  assert.ok(f.fire("click"));
+  assert.ok(f.fire("mousedown", { clientX: 49 }));
+  assert.equal(f.range.startOffset, 2);
+  assert.ok(f.fire("mousedown", { detail: 2 }));
+  assert.equal(f.range.startOffset, 2);
+  assert.equal(f.doc.activeElement, f.root);
+  assert.deepEqual(f.changes, Array(2).fill(["Event", "selectionchange", false, false]));
+  assert.equal(f.edits.length, 0);
+  assert.equal(f.fire("mousedown", { shiftKey: true }), false);
+  f.math.className = "ProseMirror-selectednode";
+  assert.equal(f.fire("mousedown", {}, f.src), false);
+  f.src.focus();
+  assert.equal(f.fire("dblclick"), false);
+  f.root.focus();
+  f.range.setStart(f.src, 0);
+  assert.equal(f.fire("click"), false);
+  const d = await mathFrame(true);
+  assert.ok(d.fire("mousedown"));
+  assert.equal(d.range.startContainer, d.following);
+  assert.equal(d.range.startOffset, 0);
+  assert.equal(d.root.childNodes.length, 2);
+});
+
+test("double click uses current callback and translates iframe coordinates after note reuse", async () => {
+  const f = await mathFrame();
+  await f.mount({ ...f.item, id: 9, key: "NEW" }, "new:");
+  assert.ok(f.fire("dblclick"));
+  assert.equal(f.edits.length, 1);
+  const { token, rect, ...session } = f.edits[0];
+  assert.ok(token);
+  assert.deepEqual(session, { noteKey: "1:NEW", latex: "new:x", displayMode: false, canChangeDisplayMode: true });
+  assert.deepEqual([rect?.left, rect?.top, rect?.right, rect?.bottom], [110, 220, 150, 235]);
+  f.bridge.unmount();
+  assert.equal(f.fire("dblclick"), false);
+});
+
+for (const from of [false, true]) for (const to of [false, true]) {
+  test("replace math displayMode " + from + " -> " + to, async () => {
+    const f = await mathFrame(from);
+    f.following.add("#text", "right");
+    f.following.add("img", "", "ProseMirror-separator");
+    f.following.add("br", "", "ProseMirror-trailingBreak");
+    f.fire("dblclick");
+    const session = f.edits[0];
+    assert.equal(session.displayMode, from);
+    assert.equal(session.canChangeDisplayMode, true);
+    assert.deepEqual(await f.bridge.replaceMathFormula(session.token, "\\[a<b\\]", to), {
+      ok: true, method: "editor-postmessage", noteStableKey: key, message: "已更新公式",
+    });
+    const node = f.root.querySelector(".math")!;
+    assert.equal(node.localName, to ? "pre" : "span");
+    assert.equal(node.textContent, to ? "$$a<b$$" : "$a<b$");
+    assert.equal(node.parentNode!.localName, to ? "div" : "p");
+    assert.equal(f.range.collapsed, true);
+    assert.equal(f.range.startContainer, to ? node.nextElementSibling : node.parentNode);
+    assert.equal(f.range.startOffset, to ? 0 : node.index + 1);
+    if (!from && to) {
+      assert.deepEqual(f.root.childNodes.map(n => [n.localName, n.textContent]), [
+        ["p", "left"], ["pre", "$$a<b$$"], ["p", "right"],
+      ]);
+      assert.equal(f.root.querySelector("br,img"), null);
+    }
+    assert.equal((await f.bridge.replaceMathFormula(session.token, "duplicate", to)).ok, false);
+  });
+}
+
+test("splitting at paragraph end drops an artifact-only right side and leaves the caret after the display", async () => {
+  const f = await mathFrame();
+  f.p.add("#text", "\u200B");
+  f.p.add("br", "", "ProseMirror-trailingBreak");
+  f.fire("dblclick");
+  assert.ok((await f.bridge.replaceMathFormula(f.edits[0].token, "z", true)).ok);
+  assert.deepEqual(f.root.childNodes.map(n => n.localName), ["p", "pre"]);
+  assert.equal(f.range.startContainer, f.root);
+  assert.equal(f.range.startOffset, 2);
+});
+
+test("complex NodeView siblings prevent paragraph splitting", async () => {
+  for (const tag of ["math-inline", "img", "data-citation", "data-annotation"]) {
+    const f = await mathFrame();
+    if (tag.startsWith("data")) f.p.add("span").setAttribute(tag, "1");
+    else f.p.add(tag);
+    assert.equal(canChangeMathDisplayMode(f.math as any, f.root as any), false);
+    f.fire("dblclick");
+    assert.equal(f.edits[0].canChangeDisplayMode, false);
+    const result = await f.bridge.replaceMathFormula(f.edits[0].token, "z", true);
+    assert.equal(result.message, "当前位置暂不支持转换为块级公式");
+    assert.ok(f.math.isConnected);
+  }
+});
+
+test("stale or cancelled edits never insert a duplicate", async () => {
+  for (const reason of ["switch", "detach", "modified", "locked", "cancel", "invalid", "unmount"]) {
+    const f = await mathFrame();
+    f.fire("dblclick");
+    const { token } = f.edits[0];
+    if (reason === "switch") await f.mount({ ...f.item, id: 10, key: "OTHER" });
+    if (reason === "detach") f.math.remove();
+    if (reason === "modified") f.annotation.data = "changed";
+    if (reason === "locked") f.item.isEditable = () => false;
+    if (reason === "cancel") f.bridge.cancelMathEdit(token);
+    if (reason === "invalid") assert.equal((await f.bridge.replaceMathFormula("wrong", "z", false)).ok, false);
+    if (reason === "unmount") f.bridge.unmount();
+    assert.deepEqual(await f.bridge.replaceMathFormula(token, "z", false), {
+      ok: false, method: "failed", message: "原公式已变化或已切换笔记，请重新双击编辑",
+    }, reason);
+    assert.equal(f.root.querySelector(".math"), null);
+  }
+});
+
+test("Backspace deletes a whole inline formula through editor artifacts and inline wrappers", async () => {
+  for (const mode of ["parent", "text", "wrapper", "artifacts", "prefix"]) {
+    const f = await mathFrame();
+    if (mode === "artifacts") {
+      f.p.add("#text", "\u200B\uFEFF");
+      f.p.add("img", "", "ProseMirror-separator");
+      f.p.add("br", "", "ProseMirror-trailingBreak");
+      f.p.add("#text");
+    }
+    const parent = mode === "wrapper" ? f.p.add("strong").add("em") : f.p;
+    if (mode === "parent") f.range.setStart(f.p, 2);
+    else if (mode === "prefix") f.range.setStart(parent.add("#text", "\uFEFFright"), 1);
+    else f.range.setStart(parent.add("#text", "right"), 0);
+    assert.ok(f.fire("keydown"), mode);
+    assert.equal(f.math.isConnected, false);
+    assert.equal(f.p.textContent, mode === "parent" ? "left" : "leftright");
+    assert.equal(f.range.startContainer, f.p);
+    assert.equal(f.range.startOffset, 1);
+    assert.deepEqual(f.changes, [["Event", "selectionchange", false, false]]);
+  }
+});
+
+test("display Backspace preserves the following paragraph and locks repeats until keyup or blur", async () => {
+  for (const unlock of ["keyup", "blur"]) {
+    const f = await mathFrame(true);
+    f.range.setStart(f.following.add("#text", "right"), 0);
+    assert.ok(f.fire("keydown"));
+    assert.equal(f.range.startContainer, f.following);
+    assert.equal(f.range.startOffset, 0);
+    assert.equal(f.math.isConnected, false);
+    assert.ok(f.fire("keydown", { repeat: true }));
+    f.fire(unlock);
+    assert.equal(f.fire("keydown", { repeat: true }), false);
+  }
+});
+
+test("Backspace respects real content, selection, read-only, IME, modifiers and raw editing", async () => {
+  for (const mode of [" ", "x", "br", "selection", "readonly", "ime", "229", "src", "ctrl"]) {
+    const f = await mathFrame(false, mode === "readonly");
+    if (mode === "br") f.p.add("br");
+    f.range.setStart(f.p, f.p.childNodes.length);
+    if (mode.length === 1) f.range.setStart(f.p.add("#text", mode), 1);
+    if (mode === "selection") f.range.collapsed = false;
+    if (mode === "readonly") assert.equal(f.fire("dblclick"), false);
+    assert.equal(f.fire("keydown", {
+      isComposing: mode === "ime", keyCode: mode === "229" ? 229 : 8, ctrlKey: mode === "ctrl",
+    }, mode === "src" ? f.src : f.root), false, mode);
+    assert.ok(f.math.isConnected);
+  }
 });

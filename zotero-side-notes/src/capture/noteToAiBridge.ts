@@ -1,5 +1,6 @@
 import type { NoteSelectionOptions, SelectionViewportRect } from "../types";
 import { CleanupManager } from "../lifecycle/cleanupManager";
+import { collectSelectedTextSegments } from "../notes/pdfLinkResolver";
 import { cancelTimer, createHtml, createSvgIcon, scheduleTimer } from "../utils";
 import { extractCleanTextWithMath } from "./contentConverter";
 import { cloneRangePreservingMath, elementOf } from "./selectionCapture";
@@ -367,21 +368,34 @@ export function attachNoteContextTray(win: any): NoteContextTrayController {
 const protectedNodes =
   "span.highlight[data-annotation], span.underline[data-annotation], [data-citation], .citation, a[href], .katex, .katex-display, math-inline, math-display, span.math, pre.math, [data-latex], img, pre, code";
 
+// null means the host exposes no inspectable selection tree. An empty array
+// means the live selection was inspected and must never be replaced wholesale.
+export function linkableNoteSegments(range: Range, doc: Document) {
+  const children = range.commonAncestorContainer?.childNodes;
+  if (range.startContainer?.nodeType !== 3 && !Array.isArray(children) && !children?.length
+      && typeof doc.createTreeWalker !== "function") return null;
+  return collectSelectedTextSegments(range, doc).filter(({ node }) =>
+    !node.parentElement?.closest?.("math-inline, math-display, .katex-display, [data-latex]"));
+}
+
 function suppressLink(range: Range, html: string, doc: Document, win: Window): boolean {
-  const startEl = elementOf(range.startContainer);
-  const endEl = elementOf(range.endContainer);
-  if (startEl?.closest(protectedNodes) || endEl?.closest(protectedNodes)) return true;
-  if (/<(?:pre|code|img|math-inline|math-display)\b/i.test(html)
-    || /<a\s[^>]*\bhref=|<[^>]*\sdata-(?:annotation|citation|latex)=|<[^>]*\sclass=["'][^"']*\b(?:citation|katex|math)\b/i.test(html)) {
-    return true;
-  }
   for (const popup of doc.querySelectorAll?.<HTMLElement>(".popup-container .popup, .highlight-popup, .citation-popup") ?? []) {
     const rect = popup.getBoundingClientRect();
     if (popup.hidden || !rect.width || !rect.height) continue;
     const style = win.getComputedStyle?.(popup);
     if (style?.display !== "none" && style?.visibility !== "hidden" && style?.opacity !== "0") return true;
   }
-  return false;
+  const segments = linkableNoteSegments(range, doc);
+  if (segments) return segments.length === 0;
+  if (elementOf(range.startContainer)?.closest(protectedNodes)
+      || elementOf(range.endContainer)?.closest(protectedNodes)) return true;
+  // Markup-only hosts lack Text nodes. Ignore protected fragments, not adjacent prose.
+  const prose = html
+    .replace(/<(pre|code|math-inline|math-display)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<a\b[^>]*\shref\s*=[^>]*>[\s\S]*?<\/a\s*>/gi, "")
+    .replace(/<([\w-]+)\b[^>]*\s(?:data-(?:annotation|citation|latex)\b|class=["'][^"']*\b(?:citation|katex|math)\b)[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<[^>]*>|&nbsp;|&#160;/gi, "");
+  return !prose.trim();
 }
 
 /**
@@ -393,11 +407,15 @@ export function attachNoteSelectionSync(
   iframeDoc: Document,
   cleanup: CleanupManager,
   onSelectionChange: (selectedText: string | null, options?: NoteSelectionOptions) => void,
-  getFrameRect?: () => { left: number; top: number } | null
+  getFrameRect?: () => { left: number; top: number; height?: number } | null,
+  hostWin?: Window | null
 ): void {
   let timer: number | undefined;
   let lastNotified: string | null = null;
   let pointerDown = false;
+  // A frame blur may precede mouseup in chrome. Keep tracking that drag
+  // without treating unrelated host clicks as new note selections.
+  let awaitingRelease = false;
   let pendingAppend = false;
 
   function emit(next: string | null, options?: NoteSelectionOptions) {
@@ -439,10 +457,14 @@ export function attachNoteSelectionSync(
         if (rect && (rect.width > 0 || rect.height > 0)) {
           const x = frame?.left ?? 0;
           const y = frame?.top ?? 0;
+          const height = frame?.height ?? 0;
+          const clampY = (value: number) => y + (height > 0 ? Math.min(height, Math.max(0, value)) : value);
+          const top = clampY(rect.top);
+          const bottom = clampY(rect.bottom);
           viewportRect = {
-            left: x + rect.left, top: y + rect.top,
-            right: x + rect.right, bottom: y + rect.bottom,
-            width: rect.width, height: rect.height,
+            left: x + rect.left, top,
+            right: x + rect.right, bottom,
+            width: rect.width, height: bottom - top,
           };
         }
       } catch { /* Geometry is optional for AI selection sync. */ }
@@ -466,6 +488,7 @@ export function attachNoteSelectionSync(
     cancelTimer(iframeWin, timer);
     timer = undefined;
     pointerDown = false;
+    awaitingRelease = false;
     pendingAppend = false;
     emit(null);
   });
@@ -475,19 +498,31 @@ export function attachNoteSelectionSync(
     "mousedown",
     (ev) => {
       pointerDown = true;
+      awaitingRelease = true;
       if ((ev as MouseEvent).altKey) pendingAppend = true;
     },
     true
   );
-  cleanup.addListener(
-    iframeWin,
-    "mouseup",
-    (ev) => {
+  const release = (ev: Event) => {
+    pointerDown = false;
+    awaitingRelease = false;
+    trigger(20, Boolean((ev as MouseEvent).altKey));
+  };
+  for (const type of ["mouseup", "pointerup"]) {
+    cleanup.addListener(iframeWin, type, release, true);
+    if (hostWin && hostWin !== iframeWin && typeof hostWin.addEventListener === "function") {
+      cleanup.addListener(hostWin, type, ev => {
+        if (awaitingRelease) release(ev);
+      }, true);
+    }
+  }
+  cleanup.addListener(iframeDoc, "mousemove", ev => {
+    if (awaitingRelease && (ev as MouseEvent).buttons === 0) {
       pointerDown = false;
-      trigger(20, Boolean((ev as MouseEvent).altKey));
-    },
-    true
-  );
+      awaitingRelease = false;
+      trigger(20, false);
+    }
+  }, true);
   cleanup.addListener(iframeWin, "blur", () => {
     pendingAppend = false;
     pointerDown = false;

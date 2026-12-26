@@ -1,15 +1,18 @@
 import type { EditorBridgeHandle, EditorMountOptions, InsertResult, NoteSelectionOptions, PdfLinkAnnotation } from "../types";
-import { buildLinkedNoteSpanHtml, collectSelectedTextSegments } from "./pdfLinkResolver";
+import { buildLinkedNoteSpanHtml } from "./pdfLinkResolver";
 import { CleanupManager } from "../lifecycle/cleanupManager";
 import { IdempotencyGuard, makeStableKey } from "./bindingPolicy";
 import { lookupNote, validNote } from "./noteResolver";
 import { sanitizeHtmlForZotero } from "../capture/contentConverter";
-import { attachNoteSelectionSync } from "../capture/noteToAiBridge";
+import { attachNoteSelectionSync, linkableNoteSegments } from "../capture/noteToAiBridge";
 import { buildMathNoteHtml } from "../ui/mathCatalog";
+import { attachMathNodeInteraction, canChangeMathDisplayMode, readMathLatex, replaceMathNodeInDom } from "./mathNodeInteraction";
+import { SVG_NS } from "../utils";
 
 const guard = new IdempotencyGuard(1800);
 const pending = new Set<string>();
 const env = globalThis as any;
+let mathTokenSequence = 0;
 
 const VOID_HTML_TAGS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -143,6 +146,20 @@ export class EditorBridge implements EditorBridgeHandle {
   private enhancedIframeWin: Window | null = null;
   private enhancedIframeDoc: Document | null = null;
   private enhancedCallback: EditorMountOptions["onNoteSelectionChange"] | undefined;
+  private enhancedMathCallback?: EditorMountOptions["onOpenMathPalette"];
+  private syncToolbarMathBtn?: () => void;
+  private mathGeneration = 0;
+  private onEditMathFormula?: EditorMountOptions["onEditMathFormula"];
+  private activeMathEdit?: {
+    token: string;
+    generation: number;
+    noteKey: string;
+    document: Document;
+    root: HTMLElement;
+    element: Element;
+    originalLatex: string;
+    originalDisplayMode: boolean;
+  };
 
   private hideLinksContainer(editor: any) {
     const linksContainer = editor?.querySelector?.("#links-container") as HTMLElement | null;
@@ -166,6 +183,8 @@ export class EditorBridge implements EditorBridgeHandle {
     tabID,
     readOnly,
     onNoteSelectionChange,
+    onOpenMathPalette,
+    onEditMathFormula,
   }: EditorMountOptions) {
     const nextReadOnly = !!readOnly || !noteItem.isEditable();
     const existing = this.editor;
@@ -175,16 +194,19 @@ export class EditorBridge implements EditorBridgeHandle {
     const canReuse = Boolean(
       existing &&
       existing.parentElement === hostEl &&
-      !existing._destroyed &&
-      (!sameNote || this.readOnly === nextReadOnly)
+      !existing._destroyed
     );
 
     if (canReuse) {
-      if (sameNote) {
+      this.onEditMathFormula = onEditMathFormula;
+      if (sameNote && this.readOnly === nextReadOnly) {
+        this.item = noteItem;
         this.setTabID(tabID);
-        void this.enhanceEditorIframe(existing, onNoteSelectionChange, noteItem.id);
+        void this.enhanceEditorIframe(existing, onNoteSelectionChange, onOpenMathPalette, noteItem.id);
         return;
       }
+      this.cancelMathEdit();
+      this.mathGeneration++;
       this.saveSync();
       const previousInst = existing.getCurrentInstance?.() ?? null;
       this.item = noteItem;
@@ -196,7 +218,9 @@ export class EditorBridge implements EditorBridgeHandle {
         this.hideLinksContainer(existing);
         existing.tabID = tabID;
         existing.item = noteItem;
-        void this.enhanceEditorIframe(existing, onNoteSelectionChange, noteItem.id, previousInst);
+        this.syncToolbarMathBtn?.();
+        void this.enhanceEditorIframe(existing, onNoteSelectionChange, onOpenMathPalette, noteItem.id,
+          sameNote ? undefined : previousInst);
         return;
       } catch {
         // Fall back to a fresh mount if in-place reuse throws.
@@ -204,6 +228,7 @@ export class EditorBridge implements EditorBridgeHandle {
     }
 
     this.unmount();
+    this.onEditMathFormula = onEditMathFormula;
     const editor = (doc as any).createXULElement("note-editor");
     this.editor = editor;
     this.item = noteItem;
@@ -216,7 +241,7 @@ export class EditorBridge implements EditorBridgeHandle {
       editor.tabID = tabID;
       editor.item = noteItem;
       this.hideLinksContainer(editor);
-      void this.enhanceEditorIframe(editor, onNoteSelectionChange, noteItem.id, null);
+      void this.enhanceEditorIframe(editor, onNoteSelectionChange, onOpenMathPalette, noteItem.id, null);
     } catch (error) {
       this.unmount();
       throw error;
@@ -226,6 +251,7 @@ export class EditorBridge implements EditorBridgeHandle {
   private async enhanceEditorIframe(
     editor: any,
     onSelectionChange?: EditorMountOptions["onNoteSelectionChange"],
+    onOpenMathPalette?: EditorMountOptions["onOpenMathPalette"],
     expectedItemID?: number,
     previousInst?: any
   ) {
@@ -255,8 +281,10 @@ export class EditorBridge implements EditorBridgeHandle {
         this.iframeCleanup &&
         this.enhancedIframeWin === iframeWin &&
         this.enhancedIframeDoc === iframeDoc &&
-        this.enhancedCallback === onSelectionChange
+        this.enhancedCallback === onSelectionChange &&
+        this.enhancedMathCallback === onOpenMathPalette
       ) {
+        this.syncToolbarMathBtn?.();
         return;
       }
       this.iframeCleanup?.runAll();
@@ -265,6 +293,7 @@ export class EditorBridge implements EditorBridgeHandle {
       this.enhancedIframeWin = iframeWin;
       this.enhancedIframeDoc = iframeDoc;
       this.enhancedCallback = onSelectionChange;
+      this.enhancedMathCallback = onOpenMathPalette;
 
       // The iframe-local rule covers both existing and subsequently recreated buttons,
       // and adds a subtle lossless indicator for linked note summaries.
@@ -272,20 +301,86 @@ export class EditorBridge implements EditorBridgeHandle {
       style.setAttribute("data-zsn-hide-bn-toggle", "true");
       style.textContent =
         ".bn-toggle-left-pane { display: none !important; }" +
+        "math-inline:not(.ProseMirror-selectednode), math-display:not(.ProseMirror-selectednode) { cursor: pointer; border-radius: 4px; transition: background-color 120ms ease; }" +
+        "math-inline:not(.ProseMirror-selectednode):hover, math-display:not(.ProseMirror-selectednode):hover { background-color: rgba(0, 122, 255, 0.08); }" +
         "span.underline[data-annotation] { text-decoration: underline dotted rgba(0, 122, 255, 0.55); text-underline-offset: 3px; border-radius: 3px; transition: background-color 120ms ease; }" +
-        "span.underline[data-annotation]:hover { background-color: rgba(0, 122, 255, 0.08); }";
+        "span.underline[data-annotation]:hover { background-color: rgba(0, 122, 255, 0.08); }" +
+        `
+        :where(.zsn-editor-math-btn) {
+          background: transparent; border: 0; display: inline-flex;
+          align-items: center; justify-content: center; cursor: pointer;
+        }
+        .zsn-editor-math-btn[hidden] { display: none !important; }
+        .toolbar[role="toolbar"] .middle,
+        .toolbar .middle {
+          flex-wrap: nowrap !important;
+          min-width: 0;
+        }
+        .toolbar[role="toolbar"] .start,
+        .toolbar[role="toolbar"] .end,
+        .toolbar .start,
+        .toolbar .end {
+          flex-shrink: 0;
+        }
+        @media (max-width: 360px) {
+          .toolbar[role="toolbar"],
+          .toolbar {
+            padding-inline: 2px !important;
+            gap: 2px !important;
+          }
+          .toolbar[role="toolbar"] .middle,
+          .toolbar .middle {
+            gap: 0px !important;
+          }
+          .toolbar[role="toolbar"] .toolbar-button,
+          .toolbar .toolbar-button {
+            min-width: 24px !important;
+            width: 26px !important;
+            padding-inline: 2px !important;
+            margin-inline: 0 !important;
+          }
+          .toolbar[role="toolbar"] .toolbar-button svg,
+          .toolbar .toolbar-button svg {
+            width: 18px;
+            height: 18px;
+          }
+        }
+        `;
       scope.addDom(style);
       (iframeDoc.head || iframeDoc.documentElement).appendChild(style);
       const getFrameRect = () => {
         const frame = editor._iframe || editor.querySelector?.("#editor-view, browser, iframe") || editor;
         return frame?.getBoundingClientRect?.() ?? null;
       };
+      attachMathNodeInteraction({
+        iframeWin, iframeDoc, scope, getFrameRect,
+        isReadOnly: () => {
+          const current = editor.getCurrentInstance?.();
+          return this.readOnly || !this.item?.isEditable?.() || current?._iframeWindow?.document !== iframeDoc ||
+            (current._item?.id != null && current._item.id !== this.item.id);
+        },
+        onRequestEdit: (element, latex, displayMode, rect) => {
+          const noteKey = this.getActiveNoteStableKey();
+          const root = iframeDoc.querySelector<HTMLElement>(".ProseMirror");
+          if (!noteKey || !root?.contains(element) || !this.onEditMathFormula) return;
+          const token = "math-" + ++mathTokenSequence;
+          this.activeMathEdit = {
+            token, generation: this.mathGeneration, noteKey, document: iframeDoc, root,
+            element, originalLatex: latex, originalDisplayMode: displayMode,
+          };
+          this.onEditMathFormula({
+            token, noteKey, latex, displayMode, canChangeDisplayMode: canChangeMathDisplayMode(element, root),
+          }, rect);
+        },
+      });
       const guardedSelection = onSelectionChange
         ? (text: string | null, opts?: NoteSelectionOptions) => {
             if (!this.applyingLink) onSelectionChange(text, opts);
           }
         : undefined;
-      if (guardedSelection) attachNoteSelectionSync(iframeWin, iframeDoc, scope, guardedSelection, getFrameRect);
+      if (guardedSelection) attachNoteSelectionSync(
+        iframeWin, iframeDoc, scope, guardedSelection, getFrameRect, editor?.ownerDocument?.defaultView
+      );
       if (this.onEditorScroll) scope.addListener(iframeWin, "scroll", this.onEditorScroll, true);
 
       // Bind Ctrl+Shift+M / Alt+M inside the editor iframe for instant inline LaTeX right after text
@@ -306,6 +401,137 @@ export class EditorBridge implements EditorBridgeHandle {
         },
         true
       );
+
+      if (onOpenMathPalette) {
+        try {
+          let button: HTMLButtonElement | undefined;
+          let observer: MutationObserver | undefined;
+          let syncingToolbar = false;
+          const isVisible = (el: HTMLElement) => {
+            if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+            const elStyle = iframeWin.getComputedStyle?.(el);
+            return elStyle?.display !== "none" && elStyle?.visibility !== "hidden";
+          };
+          const bindButton = (btn: HTMLButtonElement) => {
+            scope.addDom(btn);
+            const consume = (e: Event) => {
+              e.preventDefault();
+              e.stopPropagation();
+            };
+            scope.addListener(btn, "mousedown", consume);
+            scope.addListener(btn, "click", (e) => {
+              consume(e);
+              if (this.readOnly) return;
+              const rect = btn.getBoundingClientRect();
+              const frame = getFrameRect();
+              const x = frame?.left ?? 0;
+              const y = frame?.top ?? 0;
+              onOpenMathPalette({
+                left: x + rect.left, right: x + rect.right,
+                top: y + rect.top, bottom: y + rect.bottom,
+                width: rect.width, height: rect.height,
+              } as DOMRect);
+            });
+            return btn;
+          };
+          const syncToolbarMathButton = () => {
+            if (syncingToolbar || this.iframeCleanup !== scope) return;
+            syncingToolbar = true;
+            try {
+              const toolbar = iframeDoc.querySelector<HTMLElement>(
+                '.toolbar[role="toolbar"], .toolbar, .editor-toolbar, [role="toolbar"]'
+              );
+              observer?.disconnect();
+              if (!toolbar) {
+                const root = iframeDoc.body || iframeDoc.documentElement;
+                if (root) {
+                  try { observer?.observe(root, { childList: true, subtree: true }); } catch {}
+                }
+                return;
+              }
+              const middle = toolbar.querySelector<HTMLElement>(".middle");
+              // Watch only the formatting group and its containers during editing.
+              for (const target of new Set([toolbar.parentElement, toolbar, middle].filter(Boolean))) {
+                if (target) {
+                  try { observer?.observe(target, { childList: true }); } catch {}
+                }
+              }
+              const existing = toolbar.querySelector<HTMLButtonElement>('[data-zsn-editor-math-btn="true"]');
+              if (existing && existing !== button) {
+                button?.remove();
+                button = bindButton(existing);
+              }
+              if (this.readOnly) {
+                if (button) button.hidden = true;
+                return;
+              }
+              if (!button) {
+                button = bindButton(iframeDoc.createElement("button"));
+                button.type = "button";
+                button.className = "toolbar-button zsn-editor-math-btn";
+                button.setAttribute("data-zsn-editor-math-btn", "true");
+                button.title = "插入行内/块级 LaTeX 公式 (Alt+M / Ctrl+Shift+M)";
+                button.setAttribute("aria-label", "插入公式");
+                const svg = iframeDoc.createElementNS(SVG_NS, "svg");
+                svg.setAttribute("width", "20");
+                svg.setAttribute("height", "20");
+                svg.setAttribute("viewBox", "0 0 20 20");
+                svg.setAttribute("fill", "none");
+                svg.setAttribute("aria-hidden", "true");
+                const path = iframeDoc.createElementNS(SVG_NS, "path");
+                path.setAttribute("d", "M15.2 5.2V3.2H4.8L10.6 10L4.8 16.8H15.2V14.8");
+                path.setAttribute("stroke", "currentColor");
+                path.setAttribute("stroke-width", "1.45");
+                path.setAttribute("stroke-linecap", "round");
+                path.setAttribute("stroke-linejoin", "round");
+                svg.appendChild(path);
+                button.appendChild(svg);
+              }
+              button.hidden = false;
+              if (middle) {
+                const middleChildren = Array.from(middle.children).filter(el =>
+                  el !== button && isVisible(el as HTMLElement));
+                const searchAnchor = middleChildren.length >= 2 ? middleChildren.at(-1) : null;
+                if (searchAnchor) {
+                  if (button.parentElement !== middle || button.nextElementSibling !== searchAnchor) {
+                    searchAnchor.before(button);
+                  }
+                } else if (button.parentElement !== middle || middle.lastElementChild !== button) {
+                  middle.appendChild(button);
+                }
+              } else {
+                const start = toolbar.querySelector<HTMLElement>(".start");
+                if (start && isVisible(start)) {
+                  if (start.lastElementChild !== button) start.appendChild(button);
+                } else if (toolbar.firstElementChild !== button) {
+                  toolbar.prepend(button);
+                }
+              }
+            } finally {
+              syncingToolbar = false;
+            }
+          };
+          // Prefer the privileged chrome MutationObserver so Gecko XrayWrapper never throws
+          // when passing a chrome callback into an unprivileged resource:// iframe constructor.
+          const Observer =
+            editor?.ownerDocument?.defaultView?.MutationObserver ||
+            env.MutationObserver;
+          if (typeof Observer === "function") {
+            try {
+              const created: MutationObserver = new Observer(syncToolbarMathButton);
+              observer = created;
+              scope.addObserver(created);
+            } catch (error) {
+              env.Zotero?.logError?.(error);
+            }
+          }
+          this.syncToolbarMathBtn = syncToolbarMathButton;
+          scope.add(() => { this.syncToolbarMathBtn = undefined; });
+          syncToolbarMathButton();
+        } catch (error) {
+          env.Zotero?.logError?.(error);
+        }
+      }
     } catch {
       // Ignore detached editor frames.
     }
@@ -349,17 +575,57 @@ export class EditorBridge implements EditorBridgeHandle {
   }
 
   unmount() {
+    this.cancelMathEdit();
+    this.mathGeneration++;
+    this.onEditMathFormula = undefined;
     this.iframeCleanup?.runAll();
     this.iframeCleanup = null;
     this.enhancedIframeWin = null;
     this.enhancedIframeDoc = null;
     this.enhancedCallback = undefined;
+    this.enhancedMathCallback = undefined;
+    this.syncToolbarMathBtn = undefined;
     const editor = this.editor;
     if (!editor) return;
     try { this.saveSync(); } finally {
       this.editor = this.item = null;
       try { editor.destroy?.(); } finally { editor.remove(); }
     }
+  }
+
+  cancelMathEdit(token?: string) {
+    if (token === undefined || token === this.activeMathEdit?.token) this.activeMathEdit = undefined;
+  }
+
+  async replaceMathFormula(token: string, latex: string, displayMode: boolean): Promise<InsertResult> {
+    const edit = this.activeMathEdit;
+    const stale = (): InsertResult => {
+      this.cancelMathEdit(token);
+      return { ok: false, method: "failed", message: "原公式已变化或已切换笔记，请重新双击编辑" };
+    };
+    if (!edit || edit.token !== token) {
+      this.cancelMathEdit();
+      return stale();
+    }
+    const { document: doc, element, root, noteKey } = edit;
+    const inst = this.editor?.getCurrentInstance?.();
+    const win = inst?._iframeWindow;
+    const valid = () => this.activeMathEdit === edit && edit.generation === this.mathGeneration &&
+      noteKey === this.getActiveNoteStableKey() && !this.readOnly && this.item?.isEditable?.() &&
+      inst === this.editor?.getCurrentInstance?.() && !inst?._destroyed && win?.document === doc &&
+      (inst._item?.id == null || inst._item.id === this.item.id) &&
+      element.isConnected && element.ownerDocument === doc && root.contains(element) &&
+      root === doc.querySelector(".ProseMirror") && (element.localName === "math-display") === edit.originalDisplayMode &&
+      readMathLatex(element) === edit.originalLatex;
+    if (!valid()) return stale();
+    inst.focus?.();
+    root.focus();
+    // Focus handlers may synchronously replace the editor or its NodeViews.
+    if (!valid()) return stale();
+    const result = replaceMathNodeInDom(doc, win, root, element, latex, displayMode);
+    if (!result.ok) return { ok: false, method: "failed", message: result.reason ?? "无法更新公式" };
+    this.cancelMathEdit(token);
+    return { ok: true, method: "editor-postmessage", noteStableKey: noteKey, message: "已更新公式" };
   }
 
   async insertHtml(html: string, hash: string, target?: string): Promise<InsertResult> {
@@ -430,9 +696,16 @@ export class EditorBridge implements EditorBridgeHandle {
           const iframeDoc: Document | undefined = iframeWin?.document;
           const sel = iframeWin?.getSelection?.() || iframeDoc?.getSelection?.();
           const range = sel?.rangeCount && !sel.isCollapsed ? sel.getRangeAt(0) : null;
-          const segments = range && iframeDoc ? collectSelectedTextSegments(range, iframeDoc) : [];
-
-          if (segments.length >= 2 && iframeWin && iframeDoc && sel && typeof iframeDoc.createRange === "function") {
+          const segments = range && iframeDoc ? linkableNoteSegments(range, iframeDoc) : null;
+          if (segments && !segments.length) return fail("当前选区无可链接的普通文字");
+          const single = segments?.length === 1 ? segments[0] : null;
+          const exact = single && range.startContainer === single.node && range.endContainer === single.node
+            && range.startOffset === single.start && range.endOffset === single.end;
+          // Even one surviving segment must be isolated if the range includes protected content.
+          if (segments && !exact) {
+            if (!iframeDoc?.createRange || !sel?.addRange || !sel.removeAllRanges) {
+              return fail("无法定位选区，请重新选中文字后重试");
+            }
             this.applyingLink = true;
             try {
               const pmEl = iframeDoc.querySelector?.<HTMLElement>(".ProseMirror");
@@ -453,14 +726,18 @@ export class EditorBridge implements EditorBridgeHandle {
                 sel.removeAllRanges();
                 sel.addRange(sub);
                 // Synchronously notify ProseMirror DOMObserver so view.state.selection matches `sub`.
-                if (typeof iframeWin.Event === "function") {
-                  iframeDoc.dispatchEvent(new iframeWin.Event("selectionchange"));
-                }
+                try {
+                  if (typeof iframeDoc.createEvent === "function") {
+                    const ev = iframeDoc.createEvent("Event");
+                    ev.initEvent("selectionchange", false, false);
+                    iframeDoc.dispatchEvent(ev);
+                  } else if (typeof iframeWin.Event === "function") {
+                    iframeDoc.dispatchEvent(new iframeWin.Event("selectionchange"));
+                  }
+                } catch { /* Gecko can reject cross-compartment event synthesis. */ }
                 inst._postMessage({ action: "insertHTML", html: segHtml });
                 applied++;
-                if (i > 0) {
-                  await new Promise((resolve) => env.setTimeout(resolve, 65));
-                }
+                await new Promise((resolve) => env.setTimeout(resolve, i > 0 ? 65 : 45));
               }
               if (!applied) return fail("未能应用跨段链接，请重新选中文字后重试");
             } finally {
@@ -468,8 +745,8 @@ export class EditorBridge implements EditorBridgeHandle {
             }
           } else {
             // Single-segment (or headless mock) fast path: 0ms in-place replace via official insertHTML.
-            const singleHtml = segments.length === 1
-              ? buildLinkedNoteSpanHtml(segments[0]!.text, source.annotation) || html
+            const singleHtml = single
+              ? buildLinkedNoteSpanHtml(single.text, source.annotation) || html
               : html;
             inst._postMessage({ action: "insertHTML", html: singleHtml });
           }

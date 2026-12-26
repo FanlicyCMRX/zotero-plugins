@@ -8,7 +8,7 @@
  * 100% lossless cleanup via CleanupManager.
  */
 
-import type { MathPaletteCallbacks, MathPaletteHandle } from "../types";
+import type { MathEditSession, MathPaletteCallbacks, MathPaletteHandle } from "../types";
 import { CleanupManager } from "../lifecycle/cleanupManager";
 import { createHtml, createSvgIcon } from "../utils";
 import {
@@ -30,6 +30,9 @@ export function createMathPalette(
   let openState = false;
   let displayMode = Boolean(initialDisplayMode);
   let defaultDisplayMode = Boolean(initialDisplayMode);
+  let editSession: MathEditSession | null = null;
+  let savedInsertDraft = "";
+  let savedInsertDisplayMode = Boolean(initialDisplayMode);
   let activeSymbolGroupId = MATH_SYMBOL_GROUPS[0]?.id || "basic";
   let activeStructureId: string | null = MATH_STRUCTURE_CATEGORIES[0]?.id || "fraction";
   let hasCustomPosition = false;
@@ -47,14 +50,28 @@ export function createMathPalette(
 
   // 1. Draggable Apple-style Header
   const header = createHtml(doc, "div", "zsn-mp-header");
+  header.title = "按住标题栏可拖动公式助手";
   const titleWrap = createHtml(doc, "div", "zsn-mp-title-wrap");
+  const dragGrip = createHtml(doc, "span", "zsn-mp-grip");
+  dragGrip.setAttribute("aria-hidden", "true");
+  dragGrip.appendChild(
+    createSvgIcon(
+      doc,
+      ["M9 6h.01", "M9 12h.01", "M9 18h.01", "M15 6h.01", "M15 12h.01", "M15 18h.01"],
+      12,
+      "2.4"
+    )
+  );
   const titleBadge = createHtml(doc, "span", "zsn-mp-sigma");
-  titleBadge.appendChild(createSvgIcon(doc, ["M17.5 6H7.2l5.3 6-5.3 6h10.3"], 13, "1.9"));
+  titleBadge.appendChild(
+    createSvgIcon(doc, ["M17.5 6.8V4.5H6.5L12.6 12L6.5 19.5H17.5V17.2"], 13, "2")
+  );
   const titleText = createHtml(doc, "span", "zsn-mp-title");
   titleText.textContent = "公式助手";
-  const dragHint = createHtml(doc, "span", "zsn-mp-drag-hint");
-  dragHint.textContent = "可拖动";
-  titleWrap.append(titleBadge, titleText, dragHint);
+  const editBadge = createHtml(doc, "span", "zsn-mp-edit-badge");
+  editBadge.textContent = "编辑中";
+  editBadge.hidden = true;
+  titleWrap.append(dragGrip, titleBadge, titleText, editBadge);
 
   // Apple segmented control: 行内 / 块级
   const segWrap = createHtml(doc, "div", "zsn-mp-segment");
@@ -101,12 +118,21 @@ export function createMathPalette(
   const structTray = createHtml(doc, "div", "zsn-mp-template-tray");
   structSection.append(structBar, structRow, structTray);
 
-  // 4. Interactive LaTeX Composer + Footer Actions
+  // 4. Interactive LaTeX Composer Card + Footer Actions
   const composerWrap = createHtml(doc, "div", "zsn-mp-composer-wrap");
+  const editorBox = createHtml(doc, "div", "zsn-mp-editor-box");
+  const editorMeta = createHtml(doc, "div", "zsn-mp-editor-meta");
+  const delimiterPill = createHtml(doc, "span", "zsn-mp-delim-pill");
+  delimiterPill.textContent = "$ … $";
+  const shortcutHint = createHtml(doc, "span", "zsn-mp-shortcut-hint");
+  shortcutHint.textContent = "Ctrl + ↵ 插入";
+  editorMeta.append(delimiterPill, shortcutHint);
+
   const composer = createHtml(doc, "textarea", "zsn-mp-composer");
   composer.rows = 2;
-  composer.placeholder = "点击上方符号或结构模板快速组合，也可直接键入 LaTeX（Ctrl+Enter 插入）";
+  composer.placeholder = "点击上方符号或结构快速组合，也可直接输入 LaTeX…";
   composer.setAttribute("spellcheck", "false");
+  editorBox.append(editorMeta, composer);
 
   const footer = createHtml(doc, "div", "zsn-mp-footer");
   const nativeBtn = createHtml(doc, "button", "zsn-mp-ghost-btn");
@@ -124,18 +150,49 @@ export function createMathPalette(
   insertBtn.title = "确认并写入当前笔记光标处 (Ctrl+Enter)";
 
   footer.append(nativeBtn, clearBtn, insertBtn);
-  composerWrap.append(composer, footer);
+  composerWrap.append(editorBox, footer);
 
   palette.append(header, symbolSection, structSection, composerWrap);
   (doc.body || doc.documentElement).appendChild(palette);
 
   const syncModeUI = () => {
+    const editing = Boolean(editSession);
+    const lockMode = Boolean(editSession && !editSession.canChangeDisplayMode);
+    palette.classList.toggle("zsn-mp-editing", editing);
+    titleText.textContent = editing ? "编辑公式" : "公式助手";
+    editBadge.hidden = !editing;
+    nativeBtn.hidden = editing;
+    insertBtn.textContent = editing ? "↵ 确认替换" : "↵ 插入笔记";
+    insertBtn.title = editing
+      ? "确认修改并替换原公式 (Ctrl+Enter)"
+      : "确认并写入当前笔记光标处 (Ctrl+Enter)";
+    shortcutHint.textContent = editing ? "Ctrl + ↵ 替换 · Esc 取消" : "Ctrl + ↵ 插入";
+    inlineSeg.disabled = lockMode && displayMode;
+    blockSeg.disabled = lockMode && !displayMode;
+    inlineSeg.title = inlineSeg.disabled
+      ? "当前位置暂不支持切换为行内公式"
+      : "行内公式（紧跟文字后插入）";
+    blockSeg.title = blockSeg.disabled
+      ? "当前位置暂不支持切换为块级公式"
+      : "独立居中块级公式";
     inlineSeg.classList.toggle("zsn-active", !displayMode);
     blockSeg.classList.toggle("zsn-active", displayMode);
+    delimiterPill.textContent = displayMode ? "$$ 块级居中 $$" : "$ 行内公式 $";
+    delimiterPill.classList.toggle("zsn-is-block", displayMode);
+  };
+
+  const exitEditMode = (notifyCancel: boolean) => {
+    if (!editSession) return;
+    const prevToken = editSession.token;
+    editSession = null;
+    composer.value = savedInsertDraft;
+    displayMode = savedInsertDisplayMode;
+    syncModeUI();
+    if (notifyCancel) callbacks.onCancelEdit?.(prevToken);
   };
 
   const applyTemplateToComposer = (template: string, preferDisplay?: boolean) => {
-    if (preferDisplay && !displayMode && !composer.value.trim()) {
+    if (preferDisplay && !editSession && !displayMode && !composer.value.trim()) {
       displayMode = true;
       syncModeUI();
     }
@@ -247,10 +304,19 @@ export function createMathPalette(
     submitting = true;
     insertBtn.disabled = true;
     try {
-      const ok = await callbacks.onInsertFormula(latex, displayMode);
-      // Only clear if the user did not continue editing the draft while awaiting insertion.
-      if (ok && composer.value === submittedText) {
-        composer.value = "";
+      if (editSession) {
+        const token = editSession.token;
+        const ok = await (callbacks.onReplaceFormula?.(token, latex, displayMode) ?? Promise.resolve(false));
+        if (ok) {
+          exitEditMode(false);
+          close();
+        }
+      } else {
+        const ok = await callbacks.onInsertFormula(latex, displayMode);
+        // Only clear if the user did not continue editing the draft while awaiting insertion.
+        if (ok && composer.value === submittedText) {
+          composer.value = "";
+        }
       }
     } finally {
       submitting = false;
@@ -258,9 +324,21 @@ export function createMathPalette(
     }
   };
 
-  const open = (anchorRect?: DOMRect | null) => {
-    openState = true;
-    palette.hidden = false;
+  const focusComposer = (selectAll = false) => {
+    composer.focus();
+    try {
+      if (selectAll) {
+        composer.setSelectionRange(0, composer.value.length);
+      } else {
+        const end = composer.value.length;
+        composer.setSelectionRange(end, end);
+      }
+    } catch {
+      // Ignore selection range errors on detached inputs
+    }
+  };
+
+  const positionPalette = (anchorRect?: DOMRect | null) => {
     if (!hasCustomPosition) {
       const left = anchorRect ? anchorRect.left - 120 : 360;
       const top = anchorRect ? anchorRect.bottom + 8 : 96;
@@ -270,10 +348,42 @@ export function createMathPalette(
       const curTop = Number.parseFloat(palette.style.top) || 96;
       clampPosition(curLeft, curTop);
     }
-    composer.focus();
+  };
+
+  const open = (anchorRect?: DOMRect | null) => {
+    if (editSession) exitEditMode(true);
+    openState = true;
+    palette.hidden = false;
+    syncModeUI();
+    positionPalette(anchorRect);
+    focusComposer(false);
+  };
+
+  const openEdit = (session: MathEditSession, anchorRect?: DOMRect | null) => {
+    if (editSession) {
+      if (editSession.token !== session.token) {
+        callbacks.onCancelEdit?.(editSession.token);
+      }
+    } else {
+      savedInsertDraft = composer.value;
+      savedInsertDisplayMode = displayMode;
+    }
+    editSession = { ...session };
+    displayMode = Boolean(session.displayMode);
+    composer.value = session.latex;
+    openState = true;
+    palette.hidden = false;
+    syncModeUI();
+    positionPalette(anchorRect);
+    focusComposer(false);
+    // Re-assert focus on the next tick in case the iframe double-click completes after chrome focus.
+    win.setTimeout?.(() => {
+      if (openState && editSession?.token === session.token) focusComposer(false);
+    }, 0);
   };
 
   const close = () => {
+    if (editSession) exitEditMode(true);
     openState = false;
     dragging = false;
     palette.classList.remove("zsn-dragging");
@@ -283,11 +393,13 @@ export function createMathPalette(
   // Wire controls & dragging
   cleanup.addListener(inlineSeg, "mousedown", (e) => e.preventDefault());
   cleanup.addListener(inlineSeg, "click", () => {
+    if (inlineSeg.disabled) return;
     displayMode = false;
     syncModeUI();
   });
   cleanup.addListener(blockSeg, "mousedown", (e) => e.preventDefault());
   cleanup.addListener(blockSeg, "click", () => {
+    if (blockSeg.disabled) return;
     displayMode = true;
     syncModeUI();
   });
@@ -320,6 +432,16 @@ export function createMathPalette(
       void submitFormula();
     }
   });
+
+  cleanup.addListener(win, "keydown", (ev) => {
+    if (!openState) return;
+    const e = ev as KeyboardEvent;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    }
+  }, true);
 
   // Dragging by header bar (skip clicks on buttons inside header)
   cleanup.addListener(header, "mousedown", (ev) => {
@@ -359,15 +481,17 @@ export function createMathPalette(
 
   return {
     toggle(anchorRect) {
-      if (openState) close();
+      if (openState && !editSession) close();
       else open(anchorRect);
     },
     open,
+    openEdit,
     close,
     isOpen: () => openState,
     setDefaultDisplayMode(next: boolean) {
       defaultDisplayMode = Boolean(next);
-      if (!composer.value.trim()) {
+      savedInsertDisplayMode = defaultDisplayMode;
+      if (!editSession && !composer.value.trim()) {
         displayMode = defaultDisplayMode;
         syncModeUI();
       }

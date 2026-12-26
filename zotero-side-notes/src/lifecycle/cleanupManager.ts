@@ -20,9 +20,11 @@ export class CleanupManager implements CleanupHandle {
 
   addListener(target: EventTarget, event: string, handler: EventListenerOrEventListenerObject,
               options?: boolean | AddEventListenerOptions) {
-    // Normalize boolean capture flag to an options object for cross-runtime compatibility
-    // (Node <=24 EventTarget fails to detach listeners when boolean `true` is passed).
-    const normalized = typeof options === "boolean" ? { capture: options } : options;
+    // Keep primitive booleans in Firefox/Zotero to avoid cross-compartment XrayWrapper errors
+    // on unprivileged iframe targets; normalize to `{ capture }` only under Node.js tests
+    // (where Node <=24 EventTarget fails to detach listeners registered with boolean `true`).
+    const isNode = typeof (globalThis as any).process?.versions?.node === "string";
+    const normalized = isNode && typeof options === "boolean" ? { capture: options } : options;
     target.addEventListener(event, handler, normalized);
     this.add(() => target.removeEventListener(event, handler, normalized));
   }

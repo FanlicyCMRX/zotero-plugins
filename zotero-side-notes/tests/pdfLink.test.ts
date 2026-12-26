@@ -212,7 +212,7 @@ test("collectSelectedTextSegments splits multi-bullet selection per text node an
   ]);
 });
 
-test("multi-bullet link applies per-segment insertHTML in reverse order without merging bullets", async () => {
+async function linkBulletSelection(protectedCount = 0) {
   const bridge = new EditorBridge();
   const key = "1:NOTE";
   const ops: Array<{ sel: string; html: string }> = [];
@@ -222,6 +222,9 @@ test("multi-bullet link applies per-segment insertHTML in reverse order without 
   const makeText = (value: string): any => ({ nodeType: 3, nodeValue: value, isConnected: true, childNodes: [] });
   const t1 = makeText("利用物理学增强的人工神经网络");
   const t2 = makeText("这些网络采用了电阻式开关材料");
+  for (const node of [t1, t2].slice(0, protectedCount)) {
+    node.parentElement = { closest: (s: string) => s.includes("[data-annotation]") ? {} : null };
+  }
   const root: any = { nodeType: 1, childNodes: [t1, t2] };
   const initialRange: any = {
     commonAncestorContainer: root,
@@ -242,6 +245,14 @@ test("multi-bullet link applies per-segment insertHTML in reverse order without 
   };
   const iframeDoc = Object.assign(new EventTarget(), {
     querySelector: () => ({ focus() {} }),
+    createEvent(kind: string) {
+      assert.equal(kind, "Event");
+      return Object.assign(new Event("selectionchange"), {
+        initEvent(type: string, bubbles: boolean, cancelable: boolean) {
+          assert.deepEqual([type, bubbles, cancelable], ["selectionchange", false, false]);
+        },
+      });
+    },
     createRange() {
       return {
         startContainer: null as any, startOffset: 0, endContainer: null as any, endOffset: 0,
@@ -251,7 +262,10 @@ test("multi-bullet link applies per-segment insertHTML in reverse order without 
     },
   });
   iframeDoc.addEventListener("selectionchange", () => selectionEvents++);
-  const iframeWin = { document: iframeDoc, Event, getSelection: () => sel };
+  const iframeWin = {
+    document: iframeDoc, getSelection: () => sel,
+    Event: class { constructor() { throw new Error("XrayWrapper access denied"); } },
+  };
   const item = { id: 3, libraryID: 1, key: "NOTE", isNote: () => true, isEditable: () => true };
   const instance = {
     _item: item,
@@ -266,13 +280,34 @@ test("multi-bullet link applies per-segment insertHTML in reverse order without 
   });
 
   const res = await bridge.linkSelectionToPdf("ignored", annotation, key);
+  bridge.unmount();
+  return { res, ops, selectionEvents, activeRange, t2 };
+}
+
+test("multi-bullet link dispatches document events and inserts in reverse order under XrayWrapper", async () => {
+  const { res, ops, selectionEvents } = await linkBulletSelection();
   assert.equal(res.ok, true);
   assert.equal(selectionEvents, 2);
   // Reverse order: Bullet 2 first, then Bullet 1 — never merges the two bullets!
   assert.deepEqual(ops.map(o => o.sel), ["这些网络采用了", "理学增强的人工神经网络"]);
   assert.equal(ops[0]!.html, buildLinkedNoteSpanHtml("这些网络采用了", annotation));
   assert.equal(ops[1]!.html, buildLinkedNoteSpanHtml("理学增强的人工神经网络", annotation));
-  bridge.unmount();
+});
+
+test("one remaining segment is isolated before insertion to preserve the existing annotation", async () => {
+  const { res, ops, selectionEvents, activeRange, t2 } = await linkBulletSelection(1);
+  assert.equal(res.ok, true);
+  assert.equal(selectionEvents, 1);
+  assert.equal(activeRange.startContainer, t2);
+  assert.equal(activeRange.endContainer, t2);
+  assert.deepEqual(ops, [{ sel: "这些网络采用了", html: buildLinkedNoteSpanHtml("这些网络采用了", annotation) }]);
+});
+
+test("fully annotated live selection never falls back to raw HTML replacement", async () => {
+  const { res, ops } = await linkBulletSelection(2);
+  assert.equal(res.ok, false);
+  assert.equal(res.message, "当前选区无可链接的普通文字");
+  assert.deepEqual(ops, []);
 });
 
 test("links replace the mounted selection repeatedly and never append to a note", async () => {

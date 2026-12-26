@@ -1,4 +1,4 @@
-import type { CapturePayload, FloatRect, MathPaletteHandle, PaneViewState, PaperContext } from "../types";
+import type { CapturePayload, FloatRect, MathEditSession, MathPaletteHandle, PaneViewState, PaperContext } from "../types";
 import { attachDockOrderGuard, deferUntilFrame } from "./dockOrderGuard";
 import { attachFloatingController, type FloatingControllerHandle } from "./floatingController";
 import { CleanupManager } from "../lifecycle/cleanupManager";
@@ -104,6 +104,15 @@ export function createWindowController(win: any, rootURI: string) {
     if (!result.ok) warn(result.message);
     return result.ok;
   }
+  async function onReplaceFormula(token: string, latex: string, displayMode: boolean) {
+    if (closed || switching) return false;
+    const result = await bridge.replaceMathFormula(token, latex, displayMode);
+    if (!result.ok) warn(result.message);
+    return result.ok;
+  }
+  function onCancelMathEdit(token: string) {
+    bridge.cancelMathEdit(token);
+  }
   async function onInsertNativeBlank() {
     if (closed || switching) return false;
     const ok = await bridge.insertMath();
@@ -126,6 +135,7 @@ export function createWindowController(win: any, rootURI: string) {
             bridge.unmount();
             noteContextTray?.clear();
             state.activeNoteStableKey = null;
+            state.activeNoteEditable = false;
           }
         },
       });
@@ -159,10 +169,7 @@ export function createWindowController(win: any, rootURI: string) {
       refresh();
     },
     onDeleteNote: deleteNote,
-    onInsertMath(anchorRect) {
-      if (!state.activeNoteStableKey) return warn("请先选择或新建笔记");
-      ensureMathPalette().toggle(anchorRect);
-    },
+    onInsertMath: onOpenMathPalette,
     onCaptureSelection: captureRight,
     onSelectBetterNotesMain() { if (state.betterNotesMainKey) select(state.betterNotesMainKey); },
     onRefreshNotes: refresh,
@@ -190,9 +197,33 @@ export function createWindowController(win: any, rootURI: string) {
   });
   cleanup.add(view.destroy);
   cleanup.add(() => bridge.unmount());
+  function onOpenMathPalette(anchorRect?: DOMRect | null) {
+    if (!state.activeNoteStableKey) return warn("请先选择或新建笔记");
+    if (bridge.isReadOnly() || bridge.getActiveNoteItem()?.isEditable?.() === false) {
+      return warn("当前笔记为只读，无法插入公式");
+    }
+    ensureMathPalette().toggle(anchorRect);
+  }
+  function onEditMathFormula(session: MathEditSession, anchorRect?: DOMRect | null) {
+    if (closed || switching) return;
+    if (!state.activeNoteStableKey || state.activeNoteStableKey !== session.noteKey) {
+      bridge.cancelMathEdit(session.token);
+      return;
+    }
+    if (bridge.isReadOnly() || bridge.getActiveNoteItem()?.isEditable?.() === false) {
+      bridge.cancelMathEdit(session.token);
+      return warn("当前笔记为只读，无法编辑公式");
+    }
+    ensureMathPalette().openEdit(session, anchorRect);
+  }
   function ensureMathPalette() {
     if (!mathPalette) {
-      mathPalette = createMathPalette(win, { onInsertFormula, onInsertNativeBlank });
+      mathPalette = createMathPalette(win, {
+        onInsertFormula,
+        onReplaceFormula,
+        onCancelEdit: onCancelMathEdit,
+        onInsertNativeBlank,
+      });
       cleanup.add(() => mathPalette?.destroy());
       mathPalette.setDefaultDisplayMode(getPref("mathDisplayDefault"));
     }
@@ -374,6 +405,7 @@ export function createWindowController(win: any, rootURI: string) {
     state.paperStableKey = state.libraryID = null;
     state.notes = [];
     state.activeNoteStableKey = state.betterNotesMainKey = null;
+    state.activeNoteEditable = false;
     render();
   }
 
@@ -409,6 +441,8 @@ export function createWindowController(win: any, rootURI: string) {
       }
       const note = result.selectedNote;
       if (!note) {
+        mathPalette?.close();
+        bridge.cancelMathEdit();
         noteLinkPopover?.hide();
         bridge.unmount();
         noteContextTray?.clear();
@@ -419,6 +453,8 @@ export function createWindowController(win: any, rootURI: string) {
         // Same note (e.g. pinned note or shared Better Notes main note): update tabID in place.
         bridge.setTabID(next.tabID);
       } else {
+        mathPalette?.close();
+        bridge.cancelMathEdit();
         noteLinkPopover?.hide();
         noteContextTray?.clear();
         const noteItem = z.Items.get(note.itemID) || (await z.Items.getAsync(note.itemID));
@@ -431,6 +467,8 @@ export function createWindowController(win: any, rootURI: string) {
           tabID: next.tabID,
           readOnly: !note.editable,
           onNoteSelectionChange,
+          onOpenMathPalette,
+          onEditMathFormula,
         });
       }
       if (token !== version) return;
@@ -445,6 +483,8 @@ export function createWindowController(win: any, rootURI: string) {
       state.hasBetterNotesMain = !!state.betterNotesMainKey;
       state.visible = true;
       state.activeNoteStableKey = bridge.getActiveNoteStableKey();
+      state.activeNoteEditable = !!state.activeNoteStableKey && !bridge.isReadOnly()
+        && bridge.getActiveNoteItem()?.isEditable?.() !== false;
       ensureReaderFeatures();
       dockOrderGuard.repair();
       render();

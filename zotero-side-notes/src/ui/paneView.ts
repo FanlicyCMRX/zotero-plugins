@@ -225,7 +225,7 @@ export function createPaneView(
   splitterEl.setAttribute("hidden", "true");
   splitterEl.appendChild(createXul(doc, "grippy"));
 
-  // 3. Minimalist Header Toolbar: [Logo] [Note Title / Notes List Toggle] [+] [∑] [⋯] [«]
+  // 3. Minimalist Header Toolbar: [Logo] [Note Title / Notes List Toggle] [+] [⋯] [«]
   const header = createHtml(doc, "div", "zsn-header");
   header.title = "按住顶栏拖动可浮空，拖至左边缘可吸附回侧栏";
 
@@ -251,11 +251,6 @@ export function createPaneView(
   createBtn.type = "button";
   createBtn.title = "为当前论文新建条目笔记";
   createBtn.appendChild(createSvgIcon(doc, ["M12 5v14", "M5 12h14"], 15, "1.7"));
-
-  const mathBtn = createHtml(doc, "button", "zsn-icon-btn");
-  mathBtn.type = "button";
-  mathBtn.title = "在光标处插入行内/块级 LaTeX 公式 (Alt+M / Ctrl+Shift+M)";
-  mathBtn.appendChild(createSvgIcon(doc, ["M17.5 6H7.2l5.3 6-5.3 6h10.3"], 15, "1.75"));
 
   const moreWrap = createHtml(doc, "div", "zsn-more-wrap");
   const moreBtn = createHtml(doc, "button", "zsn-icon-btn");
@@ -290,6 +285,7 @@ export function createPaneView(
   const alwaysOnTopMenuItem = makeMenuItem("浮空常置顶");
   alwaysOnTopMenuItem.btn.hidden = true;
   const pinMenuItem = makeMenuItem("固定当前笔记（跨论文保持）");
+  const mathMenuItem = makeMenuItem("插入公式", "Alt+M");
   const captureMenuItem = makeMenuItem("写入右侧选中文本", "Ctrl+Shift+I");
   const refreshMenuItem = makeMenuItem("刷新笔记列表");
 
@@ -298,6 +294,7 @@ export function createPaneView(
     floatMenuItem.btn,
     alwaysOnTopMenuItem.btn,
     pinMenuItem.btn,
+    mathMenuItem.btn,
     captureMenuItem.btn,
     refreshMenuItem.btn
   );
@@ -308,7 +305,7 @@ export function createPaneView(
   collapseBtn.title = "收起左侧伴读笔记栏 (Alt+Shift+N)";
   collapseBtn.appendChild(createSvgIcon(doc, ["M11.5 16.5 7 12l4.5-4.5", "M17 16.5 12.5 12 17 7.5"], 15, "1.7"));
 
-  actions.append(createBtn, mathBtn, moreWrap, collapseBtn);
+  actions.append(createBtn, moreWrap, collapseBtn);
   header.append(brandIcon, pickerBtn, actions);
 
   // 4. Context subbar
@@ -1014,12 +1011,6 @@ export function createPaneView(
     notesBrowser.hidden = true;
     callbacks.onCreateChildNote();
   });
-  bind(mathBtn, "mousedown", (e) => e.preventDefault());
-  bind(mathBtn, "click", () => {
-    closeMenu();
-    closeCardCtxMenu();
-    callbacks.onInsertMath(mathBtn.getBoundingClientRect());
-  });
   bind(moreBtn, "mousedown", (e) => e.preventDefault());
   bind(moreBtn, "click", (e) => {
     e.stopPropagation();
@@ -1048,6 +1039,11 @@ export function createPaneView(
     callbacks.onTogglePinMode();
   });
   bind(modeBadge, "click", () => callbacks.onTogglePinMode());
+  bind(mathMenuItem.btn, "mousedown", (e) => e.preventDefault());
+  bind(mathMenuItem.btn, "click", () => {
+    closeMenu();
+    callbacks.onInsertMath(moreBtn.getBoundingClientRect());
+  });
   bind(captureMenuItem.btn, "mousedown", (e) => e.preventDefault());
   bind(captureMenuItem.btn, "click", () => {
     closeMenu();
@@ -1194,7 +1190,7 @@ export function createPaneView(
     pinMenuItem.btn.classList.toggle("zsn-menu-active", state.pinMode);
 
     createBtn.disabled = !state.editable;
-    mathBtn.disabled = !hasActiveNote || shouldShowBrowser;
+    mathMenuItem.btn.disabled = !hasActiveNote || shouldShowBrowser || state.activeNoteEditable === false;
 
     paperLabel.textContent = state.paperTitle || "伴读笔记";
     paperLabel.title = state.paperTitle || "";

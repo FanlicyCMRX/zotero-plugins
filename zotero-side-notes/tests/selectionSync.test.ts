@@ -63,6 +63,58 @@ test("protected endpoints keep AI text but suppress PDF linking while normal tex
   assert.equal(selection("selected", "blockquote"), false);
 });
 
+test("mixed bullet selections keep normal prose linkable", () => {
+  for (const protectedHtml of [
+    '<span class="underline" data-annotation="x">linked</span>',
+    '<span class="math">x</span>', "<code>code</code>", '<span class="citation">cite</span>',
+  ]) {
+    assert.equal(selection(`<ul><li>selected ${protectedHtml}</li><li>more</li></ul>`), false);
+  }
+});
+
+test("drag release outside the frame and lost mouseup recover a clipped multi-bullet selection", () => {
+  const host = new EventTarget();
+  const linked = { nodeType: 3, nodeValue: "linked", parentElement: {
+    closest: (s: string) => s.includes("[data-annotation]") ? {} : null,
+  } };
+  const text = { nodeType: 3, nodeValue: "more" };
+  const root = { nodeType: 1, childNodes: [linked, text], closest: (s: string) => s.includes(".primary-editor") ? {} : null };
+  const range = {
+    commonAncestorContainer: root, startContainer: linked, startOffset: 0, endContainer: text, endOffset: 4,
+    cloneRange() { return this; }, cloneContents: () => "linked more", toString: () => "linked more",
+    getBoundingClientRect: () => ({ left: 5, right: 35, top: -60, bottom: 600, width: 30, height: 660 }),
+  };
+  const doc = Object.assign(new EventTarget(), {
+    createElementNS: () => ({ innerHTML: "linked more", append() {}, querySelector: () => null, querySelectorAll: () => [] }),
+  });
+  let pending: (() => void) | undefined;
+  const win = Object.assign(new EventTarget(), {
+    getSelection: () => ({ rangeCount: 1, getRangeAt: () => range }),
+    setTimeout(fn: () => void) { pending = fn; return 1; }, clearTimeout() { pending = undefined; },
+  });
+  const cleanup = new CleanupManager();
+  const seen: NoteSelectionOptions[] = [];
+  attachNoteSelectionSync(win as unknown as Window, doc as unknown as Document, cleanup,
+    (_, opts) => { if (opts) seen.push(opts); }, () => ({ left: 10, top: 80, height: 250 }), host as Window);
+  const flush = () => { const fn = pending; pending = undefined; fn?.(); };
+  for (const [target, type] of [[host, "mouseup"], [host, "pointerup"], [win, "pointerup"], [doc, "mousemove"]] as const) {
+    doc.dispatchEvent(new Event("mousedown"));
+    doc.dispatchEvent(new Event("selectionchange"));
+    assert.equal(pending, undefined);
+    if (target === host && type === "pointerup") win.dispatchEvent(new Event("blur"));
+    target.dispatchEvent(Object.assign(new Event(type), { buttons: 0 }));
+    flush();
+    doc.dispatchEvent(new Event("selectionchange"));
+    flush();
+  }
+  assert.equal(seen.length, 8);
+  host.dispatchEvent(new Event("mouseup"));
+  assert.equal(pending, undefined);
+  assert.equal(seen[0].suppressPdfLink, false);
+  assert.deepEqual(seen[0].viewportRect, { left: 15, right: 45, top: 80, bottom: 330, width: 30, height: 250 });
+  cleanup.runAll();
+});
+
 test("only a visible native popup suppresses PDF linking for plain text", () => {
   assert.equal(selection("selected", "", { hidden: false, width: 40 }), true);
   assert.equal(selection("selected", "", { hidden: true, width: 40 }), false);

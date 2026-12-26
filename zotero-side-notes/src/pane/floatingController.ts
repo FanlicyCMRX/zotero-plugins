@@ -51,8 +51,10 @@ export function resizeFloatRect(start: FloatRect, edge: string, dx: number, dy: 
   return next;
 }
 
-export function shouldSnapToDock(clientX: number, rectLeft: number, snapEnabled: boolean) {
-  return snapEnabled && (clientX <= DOCK_SNAP_THRESHOLD_X || rectLeft <= 20);
+// Keep the pane position for caller compatibility. Only the pointer enters the snap zone.
+export function shouldSnapToDock(clientX: number, _rectLeft: number, snapEnabled: boolean, dockLeft = 0) {
+  const base = Math.max(0, dockLeft);
+  return snapEnabled && clientX <= base + DOCK_SNAP_THRESHOLD_X;
 }
 
 export interface FloatingControllerOptions {
@@ -189,6 +191,15 @@ export function attachFloatingController(win: any, opts: FloatingControllerOptio
     ev.stopImmediatePropagation();
   }, true);
 
+  function readDockTarget(vp: Viewport) {
+    const el = doc.getElementById("tabs-deck");
+    if (!el || el.hidden) return null;
+    const deckRect = el.getBoundingClientRect();
+    return deckRect
+      ? { left: Math.round(deckRect.left), top: Math.round(deckRect.top), height: Math.round(deckRect.height || vp.height) }
+      : null;
+  }
+
   function begin(ev: Event, edge = "") {
     const e = ev as MouseEvent;
     const s = getState();
@@ -204,10 +215,9 @@ export function attachFloatingController(win: any, opts: FloatingControllerOptio
       start.x = e.clientX - bound(e.clientX - box.left, 0, start.width - 8);
       start.y = box.top;
     }
-    const deckRect = doc.getElementById("tabs-deck")?.getBoundingClientRect();
-    const deck = deckRect
-      ? { left: Math.round(deckRect.left), top: Math.round(deckRect.top), height: Math.round(deckRect.height || vp.height) }
-      : null;
+    // Only sample #tabs-deck while already floating; while docked, #tabs-deck is pushed right
+    // by #zsn-left-pane and must be measured after detaching to floating mode.
+    const deck = s.floating ? readDockTarget(vp) : null;
     drag = {
       x: e.clientX, y: e.clientY, start, current: start, vp, deck,
       edge, active: !!edge, docked: !s.floating,
@@ -234,6 +244,7 @@ export function attachFloatingController(win: any, opts: FloatingControllerOptio
       d.docked = false;
       opts.onSetFloating(true, r);
       paint(r);
+      d.deck = readDockTarget(d.vp);
     } else if (d.edge) {
       paint(r);
     } else {
@@ -244,13 +255,21 @@ export function attachFloatingController(win: any, opts: FloatingControllerOptio
     paneEl.classList.add("zsn-dragging");
     opts.onUpdateRect(r, false);
     const s = getState();
-    preview.hidden = !!d.edge || !shouldSnapToDock(clientX, r.x, s.snapToDock);
+    if (!d.edge && !d.deck) d.deck = readDockTarget(d.vp);
+    const dockLeft = Math.max(0, d.deck?.left ?? 0);
+    const wasHidden = preview.hidden;
+    preview.hidden = !!d.edge || !shouldSnapToDock(clientX, r.x, s.snapToDock, dockLeft);
     if (!preview.hidden) {
+      if (wasHidden) d.deck = readDockTarget(d.vp) ?? d.deck;
+      const margin = 6;
+      const baseLeft = Math.max(0, d.deck?.left ?? 0);
+      const baseTop = Math.max(0, d.deck?.top ?? 0);
+      const baseHeight = d.deck?.height || d.vp.height;
       Object.assign(preview.style, {
-        left: (d.deck?.left ?? 0) + "px",
-        width: s.dockedWidth + "px",
-        top: (d.deck?.top ?? 0) + "px",
-        height: (d.deck?.height || d.vp.height) + "px",
+        left: (baseLeft + margin) + "px",
+        width: Math.max(220, s.dockedWidth - margin * 2) + "px",
+        top: (baseTop + margin) + "px",
+        height: Math.max(120, baseHeight - margin * 2) + "px",
       });
     }
   }

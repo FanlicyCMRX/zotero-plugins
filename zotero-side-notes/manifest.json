@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero Side Notes",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "左侧原生伴读笔记栏（兼容 Better Notes）+ 右侧 AI 回答一键写入，卸载 100% 无损。",
   "author": "FanlicyCMRX",
   "homepage_url": "https://github.com/FanlicyCMRX/zotero-plugins/tree/main/zotero-side-notes",

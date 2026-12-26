@@ -1,6 +1,8 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { attachFloatingController, clampFloatRect, resizeFloatRect, shouldSnapToDock } from "../src/pane/floatingController";
+import {
+  attachFloatingController, clampFloatRect, DOCK_SNAP_THRESHOLD_X, resizeFloatRect, shouldSnapToDock,
+} from "../src/pane/floatingController";
 import { clearAllPrefs, getPref, setPref } from "../src/prefs";
 import { PREF_BRANCH } from "../src/types";
 
@@ -39,11 +41,16 @@ test("all eight resize directions preserve opposite edges at limits", () => {
   }
 });
 
-test("snap uses either inclusive threshold only when enabled", () => {
-  assert.equal(shouldSnapToDock(72, 80, true), true);
-  assert.equal(shouldSnapToDock(100, 20, true), true);
-  assert.equal(shouldSnapToDock(73, 21, true), false);
-  assert.equal(shouldSnapToDock(0, 0, false), false);
+test("snap depends only on the inclusive pointer threshold when enabled", () => {
+  assert.equal(shouldSnapToDock(100, 20, true), false);
+  for (const dockLeft of [0, 44, 48]) {
+    const limit = dockLeft + DOCK_SNAP_THRESHOLD_X;
+    assert.equal(shouldSnapToDock(limit + 1, 8, true, dockLeft), false);
+    for (const x of [limit, dockLeft, 0, -10]) {
+      assert.equal(shouldSnapToDock(x, 400, true, dockLeft), true);
+      assert.equal(shouldSnapToDock(x, 8, false, dockLeft), false);
+    }
+  }
 });
 
 class FakeNode {
@@ -160,15 +167,75 @@ test("picker clicks survive through 8px, drag detaches, previews and docks, cons
   assert.equal(preview.hidden, true);
   win.emit("mousemove", 60, 200);
   assert.equal(preview.hidden, false);
-  assert.equal(preview.style.width, "340px");
-  assert.equal(preview.style.top, "60px");
-  assert.equal(preview.style.height, "700px");
+  assert.equal(preview.style.left, "6px");
+  assert.equal(preview.style.width, "328px");
+  assert.equal(preview.style.top, "66px");
+  assert.equal(preview.style.height, "688px");
   win.emit("mouseup");
   assert.equal(state.floating, false);
   assert.equal(preview.hidden, true);
   assert.equal(pane.style.left, "");
   assert.equal(doc.emit("click"), true);
   assert.equal(doc.emit("click"), false);
+  controller.destroy();
+});
+
+test("a floating pane at the left margin docks only when the pointer reaches the snap zone", () => {
+  const { header, win, state, pane, preview, controller } = fixture();
+  state.floating = true;
+  controller.applyVisual();
+
+  header.emit("mousedown", 450, 110);
+  win.emit("mousemove", 220, 110);
+  assert.equal(pane.style.left, "8px");
+  assert.equal(preview.hidden, true);
+  win.emit("mouseup", 220, 110);
+  assert.equal(state.floating, true);
+  assert.equal(state.commits, 1);
+
+  header.emit("mousedown", 220, 110);
+  win.emit("mousemove", DOCK_SNAP_THRESHOLD_X + 1, 110);
+  assert.equal(preview.hidden, true);
+  win.emit("mousemove", DOCK_SNAP_THRESHOLD_X, 110);
+  assert.equal(preview.hidden, false);
+  win.emit("mouseup", DOCK_SNAP_THRESHOLD_X, 110);
+  assert.equal(state.floating, false);
+  assert.equal(preview.hidden, true);
+  controller.destroy();
+});
+
+test("dock preview re-measures #tabs-deck after detaching from docked mode beside a vertical rail", () => {
+  const { header, win, doc, state, preview, controller } = fixture();
+  const origGetById = doc.getElementById;
+  // While docked, #tabs-deck is pushed right to x=440; once detached to floating, it snaps back beside the 44px rail.
+  doc.getElementById = ((id: string) =>
+    id === "tabs-deck"
+      ? {
+          hidden: false,
+          getBoundingClientRect: () => ({
+            left: state.floating ? 44 : 440,
+            top: 0,
+            bottom: 760,
+            width: state.floating ? 956 : 560,
+            height: 760,
+          }),
+        }
+      : origGetById(id)) as any;
+
+  header.emit("mousedown", 160, 80);
+  // Drag out right to detach from docked mode
+  win.emit("mousemove", 360, 120);
+  assert.equal(state.floating, true);
+  assert.equal(preview.hidden, true);
+  // Drag back near the 44px vertical rail; preview must anchor at 44 + 6 = 50px, NOT stale 440 + 6 = 446px
+  win.emit("mousemove", 90, 120);
+  assert.equal(preview.hidden, false);
+  assert.equal(preview.style.left, "50px");
+  assert.equal(preview.style.top, "6px");
+  assert.equal(preview.style.width, "328px");
+  assert.equal(preview.style.height, "748px");
+  win.emit("mouseup");
+  assert.equal(state.floating, false);
   controller.destroy();
 });
 
