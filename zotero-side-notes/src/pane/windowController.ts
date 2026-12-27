@@ -69,9 +69,7 @@ export async function trashNoteByKey(win: any, key: string, actions: {
   actions.beforeTrash();
   const binding = readBindings();
   const pinned = binding.pinnedNoteStableKey === key;
-  const pinMode = binding.pinMode;
   if (pinned) {
-    binding.pinMode = false;
     binding.pinnedNoteStableKey = null;
   }
   const papers = Object.keys(binding.perPaperBindings)
@@ -83,7 +81,6 @@ export async function trashNoteByKey(win: any, key: string, actions: {
   } catch (error) {
     const latest = readBindings();
     if (pinned && !latest.pinnedNoteStableKey) {
-      latest.pinMode = pinMode;
       latest.pinnedNoteStableKey = key;
     }
     for (const paper of papers) latest.perPaperBindings[paper] ??= key;
@@ -137,6 +134,7 @@ export function createWindowController(win: any, rootURI: string) {
   let switching = false;
   let version = 0, secondaryVersion = 0, closed = false, creating = false;
   let toolbarSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelDomMoveRecovery: (() => void) | null = null;
   let mathTargetPane: PaneId = "A";
   let codeTargetPane: PaneId = "A";
   let imageTargetPane: PaneId = "A";
@@ -146,7 +144,7 @@ export function createWindowController(win: any, rootURI: string) {
   const state: PaneViewState = {
     visible: false, collapsed: getPref("collapsed"), width: getPref("width"),
     floating: getPref("floating"), alwaysOnTop: getPref("alwaysOnTop"),
-    paperTitle: "", paperStableKey: null, libraryID: null, editable: false, pinMode: false, notes: [], activeNoteStableKey: null,
+    paperTitle: "", paperStableKey: null, libraryID: null, editable: false, pinMode: readBindings().pinMode, notes: [], activeNoteStableKey: null,
     hasBetterNotesMain: false, betterNotesMainKey: null,
     expandedFolder: getPref("expandedFolder") || null,
     folderListHeight: getPref("folderListHeight"),
@@ -209,7 +207,7 @@ export function createWindowController(win: any, rootURI: string) {
     }
     noteLinkPopover?.hide();
     secondaryBridge.unmount();
-    noteLinkCoordinator.invalidatePane("B");
+    noteLinkCoordinator.clearAll();
     state.splitMode = "single";
     state.secondaryNoteStableKey = null;
     state.secondaryNoteTitle = "";
@@ -219,7 +217,7 @@ export function createWindowController(win: any, rootURI: string) {
     if (shouldRender) render();
   }
 
-  async function mountIntoPane(pane: PaneId, noteItem: any, readOnly: boolean, tabID: string) {
+  async function mountIntoPane(pane: PaneId, noteItem: any, readOnly: boolean, tabID: string, forceRemount = false) {
     const bridge = getBridge(pane);
     const hostEl = pane === "B" ? view.secondaryEditorHostEl : view.editorHostEl;
     if (!hostEl) throw Error("未找到分屏编辑器容器");
@@ -230,6 +228,7 @@ export function createWindowController(win: any, rootURI: string) {
       tabID,
       readOnly,
       paneId: pane,
+      forceRemount,
       onNoteSelectionChange: (text, opts) => onNoteSelectionChange(pane, text, opts),
       onOpenMathPalette: (rect) => onOpenMathPalette(rect, pane),
       onEditMathFormula: (session, rect) => onEditMathFormula(pane, session, rect),
@@ -238,6 +237,69 @@ export function createWindowController(win: any, rootURI: string) {
       onEditImage: (session, rect) => onEditImage(pane, session, rect),
       onClickNoteLink: (ev) => onClickNoteLink(pane, ev),
       onFocusPane: () => setActivePane(pane),
+    });
+  }
+
+  async function ensureVisibleEditorsMounted(forceRemount = false): Promise<void> {
+    if (closed || !paper || !state.visible || state.collapsed) return;
+    const primaryKey = state.activeNoteStableKey;
+    if (
+      primaryKey &&
+      (forceRemount || primaryBridge.getActiveNoteStableKey() !== primaryKey || !primaryBridge.isHealthy())
+    ) {
+      const token = ++version;
+      const noteItem = await lookupNoteAsync(primaryKey);
+      if (closed || token !== version || !paper || state.collapsed || state.activeNoteStableKey !== primaryKey) {
+        // Superseded or collapsed while resolving note.
+      } else if (noteItem) {
+        const editable = noteItem.isEditable?.() !== false;
+        await mountIntoPane("A", noteItem, !editable, paper.tabID, true);
+        if (!closed && token === version) {
+          const activeKey = primaryBridge.getActiveNoteStableKey();
+          state.activeNoteStableKey = activeKey;
+          state.activeNoteEditable = Boolean(activeKey) && !primaryBridge.isReadOnly()
+            && primaryBridge.getActiveNoteItem()?.isEditable?.() !== false;
+          render();
+        }
+      }
+    }
+    const secondaryKey = state.splitMode === "dual" ? (state.secondaryNoteStableKey ?? null) : null;
+    if (
+      secondaryKey &&
+      (forceRemount || secondaryBridge.getActiveNoteStableKey() !== secondaryKey || !secondaryBridge.isHealthy())
+    ) {
+      const secToken = ++secondaryVersion;
+      const secondaryItem = await lookupNoteAsync(secondaryKey);
+      if (
+        closed ||
+        secToken !== secondaryVersion ||
+        !paper ||
+        state.collapsed ||
+        state.splitMode !== "dual" ||
+        state.secondaryNoteStableKey !== secondaryKey
+      ) {
+        return;
+      }
+      if (secondaryItem) {
+        const editable = secondaryItem.isEditable?.() !== false;
+        await mountIntoPane("B", secondaryItem, !editable, paper.tabID, true);
+        if (!closed && secToken === secondaryVersion) {
+          state.secondaryNoteStableKey = secondaryBridge.getActiveNoteStableKey();
+          state.secondaryNoteEditable = Boolean(state.secondaryNoteStableKey) && !secondaryBridge.isReadOnly()
+            && secondaryBridge.getActiveNoteItem()?.isEditable?.() !== false;
+          render();
+        }
+      }
+    }
+  }
+
+  function scheduleDomMoveRecovery() {
+    if (closed || !paper || !state.visible || state.collapsed) return;
+    if (!primaryBridge.getActiveNoteStableKey() && !secondaryBridge.getActiveNoteStableKey()) return;
+    if (cancelDomMoveRecovery) return;
+    cancelDomMoveRecovery = deferUntilFrame(win, () => {
+      cancelDomMoveRecovery = null;
+      if (!closed) void ensureVisibleEditorsMounted(true);
     });
   }
 
@@ -485,6 +547,7 @@ export function createWindowController(win: any, rootURI: string) {
       void openNoteInPane("B", noteStableKey);
     },
     onSetSplitRatio(ratio, commit) {
+      noteLinkPopover?.hide();
       state.splitRatio = ratio;
       if (commit) setPref("splitRatio", ratio);
     },
@@ -711,13 +774,17 @@ export function createWindowController(win: any, rootURI: string) {
     }
     const bridge = getBridge(sourcePane);
     const canUnlink = !bridge.isReadOnly() && bridge.getActiveNoteItem()?.isEditable?.() !== false;
+    const targetExcerpt = (ev.parsed.anchor.q || "").trim();
+    const previewSnippet = targetExcerpt.length > 26 ? `${targetExcerpt.slice(0, 26)}…` : targetExcerpt;
     const actions: PopoverAction[] = [
       {
         id: "jump-note-link",
         label: "转至目标位置",
         icon: "jump",
         variant: "primary",
-        title: "在另一分区打开目标笔记并高亮定位（Ctrl/Cmd + 点击可直达）",
+        title: previewSnippet
+          ? `转至「${previewSnippet}」（Ctrl/Cmd + 点击可直达）`
+          : "在另一分区打开目标笔记并高亮定位（Ctrl/Cmd + 点击可直达）",
         onClick: async () => {
           await noteLinkCoordinator.navigateFromLink(sourcePane, ev.parsed);
         },
@@ -729,7 +796,9 @@ export function createWindowController(win: any, rootURI: string) {
         label: "断开链接",
         icon: "unlink",
         variant: "danger",
-        title: "移除此处笔记链接并保留原文",
+        title: ev.parsed.anchor.id
+          ? "移除此处及已打开对侧笔记中的双向链接（保留原文）"
+          : "移除此处笔记链接并保留原文",
         onClick: async () => {
           await noteLinkCoordinator.unlinkFromLink(sourcePane, ev.parsed, ev.linkEl);
         },
@@ -747,7 +816,9 @@ export function createWindowController(win: any, rootURI: string) {
     const paneKey = getPaneNoteKey(pane);
     const paneEditable = Boolean(paneKey) && !bridge.isReadOnly() && bridge.getActiveNoteItem()?.isEditable?.() !== false;
 
-    if (selectedText && opts?.viewportRect && !opts.suppressPdfLink && paneEditable) {
+    if (!selectedText && bridge.hasFocus?.()) {
+      noteLinkCoordinator.invalidatePane(pane);
+    } else if (selectedText && opts?.viewportRect && !opts.suppressPdfLink && paneEditable) {
       const snap = bridge.captureSelectionSnapshot(pane, opts.viewportRect, selectedText, opts.rawSelectedText);
       noteLinkCoordinator.updateSelection(pane, snap);
     }
@@ -760,13 +831,20 @@ export function createWindowController(win: any, rootURI: string) {
 
     // 1. Dual-Note Selection Linking takes top priority when both panes have staged excerpts
     if (state.splitMode === "dual" && noteLinkCoordinator.hasDualSelection()) {
+      const snapA = noteLinkCoordinator.getSnapshot("A");
+      const snapB = noteLinkCoordinator.getSnapshot("B");
+      const short = (s?: string) => {
+        const t = (s || "").trim();
+        return t.length > 18 ? `${t.slice(0, 18)}…` : t;
+      };
+      const pairDesc = snapA && snapB ? `「${short(snapA.text || snapA.anchor.q)}」 ↔ 「${short(snapB.text || snapB.anchor.q)}」` : "";
       const actions: PopoverAction[] = [
         {
           id: "note-link-both",
           label: "双向链接笔记",
           icon: "bidirectional",
           variant: "primary",
-          title: "在两份笔记的选中文本之间建立双向跳转链接",
+          title: pairDesc ? `建立双向链接：${pairDesc}` : "在两份笔记的选中文本之间建立双向跳转链接",
           onClick: async () => {
             await noteLinkCoordinator.connect("both");
           },
@@ -776,7 +854,7 @@ export function createWindowController(win: any, rootURI: string) {
           label: "单向链接",
           icon: "link",
           variant: "default",
-          title: "仅在当前选段插入指向另一份笔记选段的链接",
+          title: pairDesc ? `仅从当前选段链接至对侧：${pairDesc}` : "仅在当前选段插入指向另一份笔记选段的链接",
           onClick: async () => {
             await noteLinkCoordinator.connect(pane === "A" ? "AtoB" : "BtoA");
           },
@@ -871,7 +949,11 @@ export function createWindowController(win: any, rootURI: string) {
       defaultLanguage: getPref("codeDefaultLang"),
       autocomplete: getPref("enableCodeAutocomplete"),
     });
+    const nextPinMode = readBindings().pinMode;
+    const pinModeChanged = nextPinMode !== state.pinMode;
+    state.pinMode = nextPinMode;
     render();
+    if (pinModeChanged && paper) void refresh();
   }
 
   function render() {
@@ -901,10 +983,18 @@ export function createWindowController(win: any, rootURI: string) {
   }
 
   function toggle() {
-    state.collapsed = !state.collapsed;
+    const willCollapse = !state.collapsed;
+    if (willCollapse) {
+      primaryBridge.saveSync();
+      secondaryBridge.saveSync();
+    }
+    state.collapsed = willCollapse;
     setPref("collapsed", state.collapsed);
     view.splitterEl.removeAttribute("state");
     render();
+    if (!state.collapsed && state.visible && paper) {
+      void ensureVisibleEditorsMounted(false);
+    }
   }
 
   function select(key: string) {
@@ -934,7 +1024,10 @@ export function createWindowController(win: any, rootURI: string) {
 
   async function capture(payload: CapturePayload) {
     if (!paper || closed || switching) return false;
-    if (state.collapsed) toggle();
+    if (state.collapsed) {
+      toggle();
+      await ensureVisibleEditorsMounted(false);
+    }
     const pane = resolvePreferredPane();
     const key = getPaneNoteKey(pane);
     if (!key) { warn("请先选择或新建笔记"); return false; }
@@ -968,7 +1061,8 @@ export function createWindowController(win: any, rootURI: string) {
     secondaryVersion++;
     noteContextTray?.clear();
     paper = null;
-    state.visible = state.editable = state.pinMode = state.hasBetterNotesMain = false;
+    state.visible = state.editable = state.hasBetterNotesMain = false;
+    state.pinMode = readBindings().pinMode;
     state.paperTitle = "";
     state.paperStableKey = state.libraryID = null;
     state.notes = [];
@@ -1001,55 +1095,25 @@ export function createWindowController(win: any, rootURI: string) {
       const notes = await listNotes(next, binding);
       if (token !== version) return;
       const result = resolveTargetNote(next, notes, binding);
-      if (result.staleBindingCleared || (binding.pinMode &&
+      if (result.staleBindingCleared || (binding.pinMode && binding.pinnedNoteStableKey &&
           !notes.some(n => n.stableKey === binding.pinnedNoteStableKey))) {
         const latest = readBindings();
         const old = latest.perPaperBindings[next.targetStableKey];
         if (old && old === binding.perPaperBindings[next.targetStableKey] &&
             !notes.some(n => n.stableKey === old)) delete latest.perPaperBindings[next.targetStableKey];
-        if (latest.pinMode && latest.pinnedNoteStableKey === binding.pinnedNoteStableKey &&
+        if (latest.pinMode && latest.pinnedNoteStableKey && latest.pinnedNoteStableKey === binding.pinnedNoteStableKey &&
             !notes.some(n => n.stableKey === latest.pinnedNoteStableKey)) {
-          latest.pinMode = false;
           latest.pinnedNoteStableKey = null;
         }
         writeBindings(latest);
       }
       const note = result.selectedNote;
-      if (!note) {
-        mathPalette?.close();
-        codePalette?.close();
-        imageStudio?.close();
-        primaryBridge.cancelMathEdit();
-        primaryBridge.cancelCodeEdit();
-        primaryBridge.cancelImageEdit();
-        noteLinkPopover?.hide();
-        noteLinkCoordinator.invalidatePane("A");
-        primaryBridge.unmount();
-        noteContextTray?.clear();
-      } else if (
-        primaryBridge.getActiveNoteStableKey() === note.stableKey &&
-        primaryBridge.isReadOnly() === !note.editable
-      ) {
-        // Same note (e.g. pinned note or shared Better Notes main note): update tabID in place.
-        primaryBridge.setTabID(next.tabID);
-      } else {
-        mathPalette?.close();
-        codePalette?.close();
-        imageStudio?.close();
-        primaryBridge.cancelMathEdit();
-        primaryBridge.cancelCodeEdit();
-        primaryBridge.cancelImageEdit();
-        noteLinkPopover?.hide();
-        noteLinkCoordinator.invalidatePane("A");
-        noteContextTray?.clear();
-        const noteItem = z.Items.get(note.itemID) || (await z.Items.getAsync(note.itemID));
-        if (token !== version) return;
-        if (!noteItem) throw Error("无法加载目标笔记");
-        await mountIntoPane("A", noteItem, !note.editable, next.tabID);
-      }
-      if (token !== version) return;
-      if (secondaryBridge.getActiveNoteStableKey()) {
-        secondaryBridge.setTabID(next.tabID);
+      if (note) {
+        const latest = readBindings();
+        if (latest.pinMode && !latest.pinnedNoteStableKey) {
+          latest.pinnedNoteStableKey = note.stableKey;
+          writeBindings(latest);
+        }
       }
       paper = next;
       state.paperTitle = next.paperTitle;
@@ -1061,12 +1125,75 @@ export function createWindowController(win: any, rootURI: string) {
       state.betterNotesMainKey = notes.find(n => n.kind === "better-notes-main")?.stableKey ?? null;
       state.hasBetterNotesMain = !!state.betterNotesMainKey;
       state.visible = true;
-      state.activeNoteStableKey = primaryBridge.getActiveNoteStableKey();
-      state.activeNoteEditable = !!state.activeNoteStableKey && !primaryBridge.isReadOnly()
-        && primaryBridge.getActiveNoteItem()?.isEditable?.() !== false;
+      state.activeNoteStableKey = note?.stableKey ?? null;
+      state.activeNoteEditable = Boolean(note?.editable);
       ensureReaderFeatures();
       dockOrderGuard.repair();
+      // Reveal #zsn-left-pane BEFORE mounting <note-editor> so Gecko creates the iframe docShell cleanly.
       render();
+
+      if (state.collapsed) {
+        if (!note || primaryBridge.getActiveNoteStableKey() !== note.stableKey) {
+          mathPalette?.close();
+          codePalette?.close();
+          imageStudio?.close();
+          primaryBridge.cancelMathEdit();
+          primaryBridge.cancelCodeEdit();
+          primaryBridge.cancelImageEdit();
+          noteLinkPopover?.hide();
+          noteLinkCoordinator.invalidatePane("A");
+          primaryBridge.unmount();
+          noteContextTray?.clear();
+        }
+      } else if (!note) {
+        mathPalette?.close();
+        codePalette?.close();
+        imageStudio?.close();
+        primaryBridge.cancelMathEdit();
+        primaryBridge.cancelCodeEdit();
+        primaryBridge.cancelImageEdit();
+        noteLinkPopover?.hide();
+        noteLinkCoordinator.invalidatePane("A");
+        primaryBridge.unmount();
+        noteContextTray?.clear();
+        state.activeNoteStableKey = null;
+        state.activeNoteEditable = false;
+        render();
+      } else if (
+        primaryBridge.getActiveNoteStableKey() === note.stableKey &&
+        primaryBridge.isReadOnly() === !note.editable &&
+        primaryBridge.isHealthy()
+      ) {
+        // Same note (e.g. pinned note or shared Better Notes main note): update tabID in place.
+        primaryBridge.setTabID(next.tabID);
+      } else {
+        const forceRemount = primaryBridge.getActiveNoteStableKey() === note.stableKey && !primaryBridge.isHealthy();
+        mathPalette?.close();
+        codePalette?.close();
+        imageStudio?.close();
+        primaryBridge.cancelMathEdit();
+        primaryBridge.cancelCodeEdit();
+        primaryBridge.cancelImageEdit();
+        noteLinkPopover?.hide();
+        noteLinkCoordinator.invalidatePane("A");
+        noteContextTray?.clear();
+        const noteItem = z.Items.get(note.itemID) || (await z.Items.getAsync(note.itemID));
+        if (token !== version || closed || state.collapsed) return;
+        if (!noteItem) throw Error("无法加载目标笔记");
+        await mountIntoPane("A", noteItem, !note.editable, next.tabID, forceRemount);
+        if (token !== version || closed) return;
+        state.activeNoteStableKey = primaryBridge.getActiveNoteStableKey();
+        state.activeNoteEditable = !!state.activeNoteStableKey && !primaryBridge.isReadOnly()
+          && primaryBridge.getActiveNoteItem()?.isEditable?.() !== false;
+        render();
+      }
+      if (token !== version) return;
+      if (secondaryBridge.getActiveNoteStableKey()) {
+        secondaryBridge.setTabID(next.tabID);
+      }
+      if (!state.collapsed && state.splitMode === "dual" && state.secondaryNoteStableKey && !secondaryBridge.isHealthy()) {
+        void ensureVisibleEditorsMounted(false);
+      }
       if (toolbarSyncTimer !== null) clearTimeout(toolbarSyncTimer);
       deferUntilFrame(win, () => {
         if (!closed && state.visible && !state.collapsed && !state.floating) dockedResize?.syncLayout();
@@ -1089,6 +1216,10 @@ export function createWindowController(win: any, rootURI: string) {
     closed = true;
     version++;
     secondaryVersion++;
+    if (cancelDomMoveRecovery) {
+      cancelDomMoveRecovery();
+      cancelDomMoveRecovery = null;
+    }
     if (toolbarSyncTimer !== null) {
       clearTimeout(toolbarSyncTimer);
       toolbarSyncTimer = null;
@@ -1104,7 +1235,7 @@ export function createWindowController(win: any, rootURI: string) {
     cleanup.addDom(link);
     (doc.head || doc.documentElement).append(link);
     anchor.before(view.paneEl, view.splitterEl);
-    dockOrderGuard = attachDockOrderGuard(win, anchor, view.paneEl, view.splitterEl);
+    dockOrderGuard = attachDockOrderGuard(win, anchor, view.paneEl, view.splitterEl, scheduleDomMoveRecovery);
     cleanup.add(dockOrderGuard.destroy);
     floatingController = attachFloatingController(win, {
       paneEl: view.paneEl, headerEl: view.headerEl,
@@ -1137,6 +1268,7 @@ export function createWindowController(win: any, rootURI: string) {
         expanded: isSplitOpen(),
       }),
       onUpdateWidth(width, commit) {
+        noteLinkPopover?.hide();
         state.width = width;
         state.maxDockedWidth = dockedResize?.getMaxWidth();
         if (commit && !isSplitOpen()) setPref("width", width);
@@ -1146,6 +1278,18 @@ export function createWindowController(win: any, rootURI: string) {
     toolbarBtn = attachReaderToolbarButton(win, toggle, state.visible && !state.collapsed);
     cleanup.add(() => toolbarBtn?.destroy());
     bindShortcuts(win, cleanup, () => state.visible, captureRight, toggle);
+    cleanup.addListener(
+      win,
+      "keydown",
+      (ev) => {
+        if ((ev as KeyboardEvent).key !== "Escape") return;
+        if (mathPalette?.isOpen() || codePalette?.isOpen() || imageStudio?.isOpen()) return;
+        if (noteLinkCoordinator.getSnapshot("A") || noteLinkCoordinator.getSnapshot("B")) {
+          noteLinkCoordinator.clearAll();
+        }
+      },
+      true
+    );
     cleanup.add(() => aiCaptureCleanup?.runAll());
     if (anchor.id === "tabs-deck") {
       const id = z.Notifier.registerObserver({
@@ -1165,6 +1309,12 @@ export function createWindowController(win: any, rootURI: string) {
       // A tab notification may already have started the first refresh.
       if (version === 0) void refresh();
     }));
+    z.uiReadyPromise?.then?.(() => {
+      if (closed) return;
+      if (!paper || (state.visible && !state.collapsed && state.activeNoteStableKey && !primaryBridge.isHealthy())) {
+        void refresh();
+      }
+    });
     return {
       saveSync() {
         primaryBridge.saveSync();

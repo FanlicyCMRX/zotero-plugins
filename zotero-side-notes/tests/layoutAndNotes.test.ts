@@ -83,7 +83,16 @@ function toolbarFixture(t: import("node:test").TestContext) {
   };
   const element = (): any => Object.defineProperty(Object.assign(new EventTarget(), {
     children: [] as any[], style: {}, dataset: {}, isConnected: true,
-    classList: { toggle() {}, contains: () => false },
+    classList: {
+      classes: new Set<string>(),
+      contains(name: string) { return this.classes.has(name); },
+      toggle(name: string, force?: boolean) {
+        force ??= !this.contains(name);
+        if (force) this.classes.add(name);
+        else this.classes.delete(name);
+        return force;
+      },
+    },
     setAttribute(this: any, key: string, value: string) { this[key] = value; },
     append(...nodes: any[]) { nodes.forEach(node => this.appendChild(node)); },
     appendChild(node: any) { node.parentElement = this; this.children.push(node); },
@@ -128,6 +137,8 @@ function toolbarFixture(t: import("node:test").TestContext) {
     unregisterEventListener(_: string, fn: unknown) { if (render === fn) render = undefined; },
   } };
   const observed = new Map<any, MutationObserverInit>();
+  const resizeTargets = new Set<HTMLElement>();
+  let notifyResize: () => void;
   let notify: () => void;
   const win = Object.assign(new EventTarget(), {
     reader,
@@ -138,6 +149,11 @@ function toolbarFixture(t: import("node:test").TestContext) {
         : id === "tabs-deck" ? { getBoundingClientRect: () => rect } : null,
     },
     getComputedStyle: (el: any) => el.style,
+    ResizeObserver: class {
+      constructor(callback: () => void) { notifyResize = callback; }
+      observe(target: HTMLElement) { resizeTargets.add(target); }
+      disconnect() { resizeTargets.clear(); }
+    },
     MutationObserver: class {
       constructor(callback: () => void) { notify = callback; }
       observe(target: any, options: MutationObserverInit) { observed.set(target, options); }
@@ -150,7 +166,7 @@ function toolbarFixture(t: import("node:test").TestContext) {
   const handle = body.children.find((el: any) => el.id === "zsn-edge-handle");
   return {
     toolbar, bar, rail, body, handle, win, rect, start, custom, readerButton, observed,
-    element, moves: () => moves,
+    element, moves: () => moves, resizeTargets, resize: () => notifyResize(),
     clicks: () => clicks, registered: () => !!render,
     open: () => env.Zotero.Reader._readers.push(reader),
     render: () => render({ reader, append: () => assert.fail("unexpected official append") }),
@@ -186,6 +202,55 @@ test("vertical slot stays above the library after rail reordering without repeat
   const moves = f.moves();
   f.mutate(f.rail);
   assert.equal(f.moves(), moves);
+});
+
+test("vertical slot tracks rail width independently of note status and releases resize observation", (t) => {
+  const f = toolbarFixture(t);
+  f.rect.width = 46;
+  f.bar.append(f.rail);
+  f.toolbar.sync(true, false);
+  const slot = f.rail.children[0];
+  const status = slot.children[0].children.find((el: any) => el.className === "zsn-vtab-status");
+  assert.ok(f.resizeTargets.has(f.rail));
+  assert.equal(slot.classList.contains("zsn-vtab-expanded"), false);
+  assert.equal(status.textContent, "已收起");
+
+  f.rect.width = 220;
+  f.resize();
+  assert.equal(slot.classList.contains("zsn-vtab-expanded"), true);
+  assert.equal(status.textContent, "已收起");
+  f.rect.width = 46;
+  f.resize();
+  assert.equal(slot.classList.contains("zsn-vtab-expanded"), false);
+
+  f.rect.width = 220;
+  f.toolbar.sync(true, true);
+  assert.equal(slot.classList.contains("zsn-vtab-expanded"), true);
+  assert.equal(status.textContent, "已展开");
+  f.toolbar.sync(true, false);
+  assert.equal(status.textContent, "已收起");
+
+  f.rect.width = 46;
+  for (const name of ["expanded", "hover-expanded"]) {
+    f.rail.classList.toggle(name, true);
+    f.mutate(f.rail, "class");
+    assert.equal(slot.classList.contains("zsn-vtab-expanded"), true);
+    f.rail.classList.toggle(name, false);
+    f.mutate(f.rail, "class");
+    assert.equal(slot.classList.contains("zsn-vtab-expanded"), false);
+  }
+
+  f.rail.remove();
+  f.mutate(f.bar);
+  assert.equal(f.resizeTargets.size, 0);
+  f.rail.isConnected = true;
+  f.bar.append(f.rail);
+  f.rect.width = 96;
+  f.mutate(f.bar);
+  assert.ok(f.resizeTargets.has(f.rail));
+  assert.equal(f.rail.children[0].classList.contains("zsn-vtab-expanded"), true);
+  f.toolbar.destroy();
+  assert.equal(f.resizeTargets.size, 0);
 });
 
 test("late library wrapper anchors the existing slot and supplies its flex order", (t) => {

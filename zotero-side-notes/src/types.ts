@@ -411,6 +411,7 @@ export interface ImageObjectStyle {
   bold?: boolean;
   italic?: boolean;
   textColor?: string;
+  textAlign?: "left" | "center" | "right";
 }
 
 export interface ImageSceneObjectBase {
@@ -433,6 +434,7 @@ export interface ImageShapeObject extends ImageSceneObjectBase {
 export interface ImageTextObject extends ImageSceneObjectBase {
   kind: "text";
   text: string;
+  autoWidth?: boolean;
 }
 
 export interface ImageFormulaObject extends ImageSceneObjectBase {
@@ -477,6 +479,7 @@ export interface EditorMountOptions {
   onEditImage?: (session: ImageEditSession, anchorRect?: DOMRect | null) => void;
   onClickNoteLink?: (event: NoteLinkClickEvent) => void;
   onFocusPane?: () => void;
+  forceRemount?: boolean;
 }
 
 export interface MathSymbolItem {
@@ -596,6 +599,8 @@ export interface EditorBridgeHandle {
     signal?: AbortSignal
   ) => Promise<boolean>;
   getGeneration: () => number;
+  hasFocus?: () => boolean;
+  isHealthy?: () => boolean;
   saveSync: () => void;
   focus: () => Promise<void>;
   unmount: () => void;

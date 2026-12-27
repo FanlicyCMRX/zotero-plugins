@@ -12,7 +12,7 @@ function hasLiveEditor(paneEl: Element): boolean {
   return Boolean(paneEl.querySelector("note-editor"));
 }
 
-export function repairDockOrder(anchorEl: Element, paneEl: Element, splitterEl: Element): number {
+export function repairDockOrder(anchorEl: Element, paneEl: Element, splitterEl: Element, onPaneMoved?: () => void): number {
   const parent = anchorEl.parentElement;
   if (!parent) return 0;
 
@@ -22,6 +22,7 @@ export function repairDockOrder(anchorEl: Element, paneEl: Element, splitterEl: 
     if (!hasLiveEditor(paneEl)) {
       anchorEl.before(paneEl);
       paneEl.after(splitterEl);
+      onPaneMoved?.();
       return 1;
     }
     return 0;
@@ -45,6 +46,7 @@ export function repairDockOrder(anchorEl: Element, paneEl: Element, splitterEl: 
     if (interlopers.some(isProtectedTabRail) || !hasLiveEditor(paneEl)) {
       anchorEl.before(paneEl);
       paneEl.after(splitterEl);
+      onPaneMoved?.();
       return interlopers.length;
     }
     // Moving the pane while a live <note-editor> is mounted would reload its iframe;
@@ -67,7 +69,7 @@ export function deferUntilFrame(win: any, callback: () => void): () => void {
   return () => clearTimeout(id);
 }
 
-export function attachDockOrderGuard(win: any, anchorEl: Element, paneEl: Element, splitterEl: Element) {
+export function attachDockOrderGuard(win: any, anchorEl: Element, paneEl: Element, splitterEl: Element, onPaneMoved?: () => void) {
   const cleanup = new CleanupManager();
   let repairing = false;
   let destroyed = false;
@@ -85,13 +87,15 @@ export function attachDockOrderGuard(win: any, anchorEl: Element, paneEl: Elemen
 
   function repair(): number {
     if (destroyed || repairing) return 0;
+    let paneMoved = false;
     repairing = true;
     try {
-      const moved = repairDockOrder(anchorEl, paneEl, splitterEl);
+      const moved = repairDockOrder(anchorEl, paneEl, splitterEl, () => { paneMoved = true; });
       observeCurrentParent();
       return moved;
     } finally {
       repairing = false;
+      if (paneMoved) onPaneMoved?.();
     }
   }
   function destroy() {

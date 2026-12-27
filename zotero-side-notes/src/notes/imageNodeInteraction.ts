@@ -32,7 +32,43 @@ export function getEditorView(inst: any) {
   } catch { return null; }
 }
 
-function locate(view: any, img: HTMLImageElement, key: string | null) {
+const imageWrapper = ".regular-image, .external-image";
+const excludedTargets = [
+  ".toolbar", ".editor-toolbar", ".popup", ".popup-container", ".zsn-img-overlay",
+  ".zsn-img-popover", ".zsn-code-overlay-bar", "a[href]", "button", "input", "select", "textarea",
+].join(", ");
+
+export function resolveClickedImage(doc: Document, event: MouseEvent):
+    { img: HTMLImageElement; wrapper: HTMLElement | null; direct: boolean } | null {
+  const target = event.target as Element | null;
+  if (!target?.closest?.(".ProseMirror")) return null;
+  const wrapper = target.closest<HTMLElement>(imageWrapper) ?? null;
+  const control = target.closest(excludedTargets);
+  // Let an enclosing link handle its click, but keep controls within a NodeView selectable.
+  if (control && control !== wrapper && !wrapper?.contains(control)) return null;
+  if (target.localName === "img") {
+    if (target.classList?.contains("ProseMirror-separator")) return null;
+    return { img: target as HTMLImageElement, wrapper, direct: true };
+  }
+  const child = wrapper?.querySelector<HTMLImageElement>("img:not(.ProseMirror-separator)");
+  if (child?.closest(".ProseMirror")) return { img: child, wrapper, direct: true };
+
+  // A positioned paragraph or list item can receive the hit over a floated NodeView.
+  const { clientX: x, clientY: y } = event;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const images = doc.querySelectorAll<HTMLImageElement>(".ProseMirror .regular-image img, .ProseMirror .external-image img");
+  for (const img of images) {
+    if (img.hidden || img.classList.contains("ProseMirror-separator")) continue;
+    const rect = img.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+      if (img.checkVisibility?.({ visibilityProperty: true }) === false) continue;
+      return { img, wrapper: img.closest<HTMLElement>(imageWrapper), direct: false };
+    }
+  }
+  return null;
+}
+
+export function locateImageNode(view: any, img: HTMLImageElement, key: string | null) {
   const doc = view.state.doc;
   const src = img.getAttribute("src") || img.src;
   function matches(node: any) {
@@ -117,12 +153,12 @@ function valid(target: ImageTarget) {
 export function attachImageNodeInteraction(opts: Options) {
   let serial = 0;
   opts.scope.add(() => { serial++; });
-  opts.scope.addListener(opts.iframeWin, "dblclick", async event => {
-    const img = event.target as HTMLImageElement;
-    if (img?.localName !== "img" || img.classList?.contains("ProseMirror-separator") ||
-        !img.closest(".ProseMirror") || opts.isReadOnly()) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
+  function canEdit(img: HTMLImageElement) {
+    return img?.localName === "img" && !img.classList?.contains("ProseMirror-separator") &&
+      img.closest(".ProseMirror") && !opts.isReadOnly() && getEditorView(opts.getInstance())?.editable !== false;
+  }
+  async function openEditForImage(img: HTMLImageElement) {
+    if (!canEdit(img)) return;
     const request = ++serial;
     const inst = opts.getInstance(), noteItem = opts.getNote();
     const isCurrent = () => request === serial && inst === opts.getInstance() &&
@@ -130,7 +166,7 @@ export function attachImageNodeInteraction(opts: Options) {
     try {
       const view = getEditorView(inst);
       const key = img.getAttribute("data-attachment-key");
-      const match = view && locate(view, img, key);
+      const match = view && locateImageNode(view, img, key);
       if (!match) throw Error("无法定位笔记图片，请重新打开笔记");
       const target = { ...match, inst, noteItem, view, isCurrent };
       if (!valid(target)) throw Error(stale);
@@ -147,7 +183,17 @@ export function attachImageNodeInteraction(opts: Options) {
     } catch (error) {
       if (isCurrent()) opts.onWarn(error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : unavailable);
     }
+  }
+  opts.scope.addListener(opts.iframeWin, "dblclick", event => {
+    if (opts.isReadOnly()) return;
+    const img = resolveClickedImage(opts.iframeWin.document, event as MouseEvent)?.img;
+    if (!img || !canEdit(img)) return;
+    event.preventDefault();
+    // Let the layout controller on the same window dismiss its selection.
+    event.stopPropagation();
+    void openEditForImage(img);
   }, true);
+  return { openEditForImage };
 }
 
 function pngUrl(bytes: Uint8Array) {

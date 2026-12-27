@@ -45,6 +45,11 @@ function createFakeEl(tag: string) {
       return child;
     },
     append(...nodes: any[]) { nodes.forEach((n) => this.appendChild(n)); },
+    before(node: any) {
+      if (!this.parentElement || node === this) return;
+      node.remove();
+      this.parentElement.insertBefore(node, this);
+    },
     insertBefore(node: any, ref: any) {
       node.parentElement = this;
       const idx = children.indexOf(ref);
@@ -421,7 +426,7 @@ function mathToolbarFixture() {
   const instance = { _iframeWindow: frame };
   const editor = Object.assign(createFakeEl("note-editor"), {
     ownerDocument: { defaultView: { MutationObserver: frame.MutationObserver } },
-    _iframe: { getBoundingClientRect: () => ({ left: 125, top: 64 }) },
+    _iframe: { contentWindow: frame, getBoundingClientRect: () => ({ left: 125, top: 64 }) },
     getCurrentInstance: () => instance,
     saveSync() {},
   });
@@ -456,10 +461,6 @@ function nativeMathToolbar(f: ReturnType<typeof mathToolbarFixture>) {
   start.appendChild(createFakeEl("button")).className = "bn-menu";
   const citation = middle.appendChild(createFakeEl("button"));
   const search = middle.appendChild(createFakeEl("button"));
-  search.before = (node: any) => {
-    node.remove();
-    middle.insertBefore(node, search);
-  };
   middle.appendChild(createFakeEl("button")).hidden = true;
   return { toolbar, start, middle, end, citation, search };
 }
@@ -488,7 +489,7 @@ test("native Sigma stays between Citation and Search across middle group rerende
   assert.equal(svg.children[0].getAttribute("stroke-width"), "1.45");
   const css = f.frame.document.head.children[0].textContent;
   assert.match(css, /flex-wrap: nowrap !important/);
-  assert.match(css, /@media \(max-width: 360px\)/);
+  assert.match(css, /@media \(max-width: 380px\)/);
   f.mutate(middle);
   assert.equal(middle.children.length, 4);
   middle.replaceChildren(citation);
@@ -508,6 +509,82 @@ test("native Sigma stays between Citation and Search across middle group rerende
   assert.equal(math.nextElementSibling, replacement.search);
   f.bridge.unmount();
   assert.equal(math.parentElement, null);
+});
+
+test("narrow toolbar keeps native dropdowns intact and places math and code before Search", async t => {
+  const f = mathToolbarFixture();
+  t.after(() => f.bridge.unmount());
+  const { middle, end, citation, search } = nativeMathToolbar(f);
+  const hidden = middle.lastElementChild;
+  const button = () => {
+    const el = createFakeEl("button");
+    el.className = "toolbar-button";
+    return el;
+  };
+  const text = middle.insertBefore(createFakeEl("div"), citation);
+  text.className = "dropdown text-dropdown";
+  const trigger = text.appendChild(button());
+  const popup = text.appendChild(createFakeEl("div"));
+  popup.className = "popup";
+  const item = popup.appendChild(button());
+  const bold = middle.insertBefore(button(), citation);
+  citation.className = "toolbar-button";
+  search.className = "toolbar-button search";
+  const more = end.appendChild(createFakeEl("div"));
+  more.className = "dropdown more-dropdown";
+  const moreTrigger = more.appendChild(button());
+
+  await f.bridge.mountNote({ ...f.options, onOpenCodePalette: () => {} });
+  const math = middle.querySelector(".zsn-editor-math-btn");
+  const code = middle.querySelector(".zsn-editor-code-btn");
+  assert.ok(math && code);
+  const checkPlacement = () => {
+    assert.deepEqual(middle.children, [text, bold, citation, math, code, search, hidden]);
+    assert.deepEqual(text.children, [trigger, popup]);
+    assert.deepEqual(popup.children, [item]);
+    assert.deepEqual(end.children, [more]);
+    assert.deepEqual(more.children, [moreTrigger]);
+  };
+  checkPlacement();
+  const insert = t.mock.method(middle, "insertBefore");
+  f.mutate(middle);
+  assert.equal(insert.mock.callCount(), 0, "a stable toolbar must not trigger another childList mutation");
+  checkPlacement();
+
+  const css: string = f.frame.document.head.children[0].textContent;
+  // Inspect individual selectors, including grouped rules inside media queries.
+  const rules = (source: string) => [...source.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .flatMap(([, selectors, body]) => selectors.split(",").map(s => ({
+      selector: s.trim().replace(/\s+/g, " ").replace(/\s*>\s*/g, " > "),
+      body,
+    })));
+  const all = rules(css);
+  for (const target of [".toolbar", ".toolbar > .middle"]) {
+    assert.ok(all.some(({ selector, body }) => selector === target && /overflow\s*:\s*visible\b/.test(body)), target);
+  }
+  for (const { selector, body } of all) {
+    if (/\.(?:toolbar|middle)(?:\[[^\]]+\])?$/.test(selector)) {
+      assert.doesNotMatch(body, /overflow(?:-x)?\s*:\s*(?:auto|hidden)\b/i, selector);
+    }
+    if (selector.includes(".toolbar-button")) {
+      assert.match(selector, /^\.toolbar(?:\[role="toolbar"\])? > \.(?:start|middle|end) > (?:\.dropdown > )?\.toolbar-button\b/);
+    }
+    if (selector.includes(".toolbar") && /\bsvg\b/.test(selector)) {
+      // Zotero's 20x20 Aa icon has no viewBox. Resizing its viewport crops the glyph.
+      assert.doesNotMatch(body, /(?:^|;)\s*(?:width|height)\s*:/i, selector);
+    }
+  }
+  const media = css.matchAll(/@media\s*\(max-width:\s*(\d+)px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g);
+  const ultra = [...media].filter(([, width]) => Number(width) <= 280).flatMap(([, , body]) => rules(body));
+  for (const target of [
+    ".toolbar > .middle > .toolbar-button",
+    ".toolbar > .middle > .dropdown > .toolbar-button",
+    ".toolbar > .end > .dropdown > .toolbar-button",
+  ]) {
+    assert.ok(ultra.some(({ selector }) => selector === target), target);
+    assert.ok(ultra.some(({ selector, body }) =>
+      selector === target + " svg" && /transform\s*:\s*scale\(/.test(body)), target);
+  }
 });
 
 test("unprivileged iframe MutationObserver failure never blocks note selection sync or math button", async () => {
@@ -846,11 +923,81 @@ test("preferences are global only within the plugin branch and uninstall clears 
   const binding = { pinMode: true, pinnedNoteStableKey: "1:ABCD2345", perPaperBindings: {} };
   writeBindings(binding);
   assert.deepEqual(readBindings(), binding);
+  writeBindings({ pinMode: false, pinnedNoteStableKey: null, perPaperBindings: {} });
+  assert.equal(readBindings().pinMode, false);
+  writeBindings({ pinMode: true, pinnedNoteStableKey: null, perPaperBindings: {} });
+  assert.equal(readBindings().pinMode, true);
   clearAllPrefs();
+  assert.deepEqual(readBindings(), { pinMode: true, pinnedNoteStableKey: null, perPaperBindings: {} });
   assert.equal(getPref("width"), 340);
   assert.equal(getPref("expandedFolder"), "");
   assert.equal(getPref("folderListHeight"), 0);
   assert.deepEqual([...values], [["extensions.other.width", 42]]);
+});
+
+function startupEditor(blank = false) {
+  const bridge = new EditorBridge();
+  const hostEl = createFakeEl("body").appendChild(createFakeEl("div"));
+  const editors: any[] = [];
+  const doc: any = {
+    createXULElement() {
+      const document = Object.assign(new EventTarget(), {
+        readyState: "complete",
+        querySelector: (selector: string) => !blank && selector === ".ProseMirror" ? {} : null,
+        createElement: createFakeEl,
+        head: createFakeEl("head"),
+      });
+      const contentWindow = Object.assign(new EventTarget(), { document });
+      const inst = { _iframeWindow: contentWindow, _initPromise: Promise.resolve() };
+      const editor = Object.assign(createFakeEl("note-editor"), {
+        _iframe: { contentWindow }, _destroyed: false,
+        getCurrentInstance: () => inst,
+        saveSync() {},
+      });
+      editors.push(editor);
+      return editor;
+    },
+  };
+  const options = { doc, hostEl, tabID: "tab", noteItem: { id: 1, isEditable: () => true } };
+  return { bridge, editors, options };
+}
+
+test("a reconnected editor with a replaced iframe cannot be reused", async () => {
+  const { bridge, editors, options } = startupEditor();
+  await bridge.mountNote(options);
+  assert.equal(bridge.isHealthy(), true);
+  editors[0]._destroyed = false;
+  editors[0]._iframe = { contentWindow: {} };
+  assert.equal(bridge.isHealthy(), false);
+  await bridge.mountNote(options);
+  assert.equal(editors.length, 2);
+  assert.equal(options.hostEl.children[0], editors[1]);
+  assert.equal(bridge.isHealthy(), true);
+  bridge.unmount();
+});
+
+test("forceRemount replaces a healthy editor once", async () => {
+  const { bridge, editors, options } = startupEditor();
+  await bridge.mountNote(options);
+  assert.equal(bridge.isHealthy(), true);
+  await bridge.mountNote({ ...options, forceRemount: true });
+  await bridge.mountNote(options);
+  assert.equal(editors.length, 2);
+  assert.equal(options.hostEl.children[0], editors[1]);
+  bridge.unmount();
+});
+
+test("a complete iframe without ProseMirror gets only one recovery mount", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { bridge, editors, options } = startupEditor(true);
+  await bridge.mountNote(options);
+  for (let i = 1; i <= 24; i++) {
+    t.mock.timers.tick(50);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(editors.length, i < 8 ? 1 : 2, "tick " + i);
+  }
+  assert.equal(options.hostEl.children.length, 1);
+  bridge.unmount();
 });
 
 test("editor bridge reuses live note-editor in place across tab and note switches without reload", async () => {

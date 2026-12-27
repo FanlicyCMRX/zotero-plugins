@@ -321,9 +321,9 @@ export function createPaneView(
   const splitHeaderCtx = createHtml(doc, "div", "zsn-split-header-ctx");
   const splitPaperLabel = createHtml(doc, "span", "zsn-paper-label");
   splitPaperLabel.textContent = "等待打开论文…";
-  const splitModeBadge = createHtml(doc, "button", "zsn-mode-badge");
+  const splitModeBadge = createHtml(doc, "button", "zsn-mode-badge zsn-pinned");
   splitModeBadge.type = "button";
-  splitModeBadge.textContent = "跟随论文";
+  splitModeBadge.textContent = "已固定笔记";
   splitModeBadge.title = "点击切换「跟随论文 / 固定当前笔记」模式";
   splitHeaderCtx.append(splitPaperLabel, splitModeBadge);
 
@@ -334,9 +334,9 @@ export function createPaneView(
   const subbar = createHtml(doc, "div", "zsn-subbar");
   const paperLabel = createHtml(doc, "span", "zsn-paper-label");
   paperLabel.textContent = "等待打开论文…";
-  const modeBadge = createHtml(doc, "button", "zsn-mode-badge");
+  const modeBadge = createHtml(doc, "button", "zsn-mode-badge zsn-pinned");
   modeBadge.type = "button";
-  modeBadge.textContent = "跟随论文";
+  modeBadge.textContent = "已固定笔记";
   modeBadge.title = "点击切换「跟随论文 / 固定当前笔记」模式";
   subbar.append(paperLabel, modeBadge);
 

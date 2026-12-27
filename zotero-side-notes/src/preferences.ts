@@ -1,8 +1,10 @@
 import {
   getPref,
+  readBindings,
   readCustomCodeGrammars,
   resetLayoutPrefs,
   setPref,
+  writeBindings,
   writeCustomCodeGrammars,
 } from "./prefs";
 import {
@@ -69,6 +71,35 @@ export function initPreferencesPane(doc: Document): void {
     onBtn.addEventListener("click", () => {
       setPref(key, true);
       updateSeg();
+      syncLive();
+    });
+  }
+
+  // Note switching mode (default: pin current note across papers)
+  const pinFollowBtn = doc.getElementById("zsn-pref-pin-follow") as HTMLButtonElement | null;
+  const pinLockedBtn = doc.getElementById("zsn-pref-pin-locked") as HTMLButtonElement | null;
+  if (pinFollowBtn && pinLockedBtn) {
+    const updatePinSeg = () => {
+      const pinned = readBindings().pinMode;
+      pinFollowBtn.classList.toggle("zsn-active", !pinned);
+      pinLockedBtn.classList.toggle("zsn-active", pinned);
+      pinFollowBtn.setAttribute("aria-checked", String(!pinned));
+      pinLockedBtn.setAttribute("aria-checked", String(pinned));
+    };
+    refreshers.push(updatePinSeg);
+    pinFollowBtn.addEventListener("click", () => {
+      const latest = readBindings();
+      latest.pinMode = false;
+      latest.pinnedNoteStableKey = null;
+      writeBindings(latest);
+      updatePinSeg();
+      syncLive();
+    });
+    pinLockedBtn.addEventListener("click", () => {
+      const latest = readBindings();
+      latest.pinMode = true;
+      writeBindings(latest);
+      updatePinSeg();
       syncLive();
     });
   }

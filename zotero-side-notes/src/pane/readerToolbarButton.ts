@@ -52,9 +52,12 @@ export function attachReaderToolbarButton(
   let vtabSlot: HTMLElement | null = null;
   let vtabBtn: HTMLButtonElement | null = null;
   let vtabIconHost: HTMLElement | null = null;
+  let vtabStatusEl: HTMLElement | null = null;
   let lastVtabActive: boolean | null = null;
   const cleanup = new CleanupManager();
   let observer: MutationObserver | undefined;
+  let railResizeObserver: ResizeObserver | undefined;
+  let observedRail: HTMLElement | null = null;
   let hasVerticalSidebar = false;
 
   const tooltipText = () =>
@@ -134,6 +137,12 @@ export function attachReaderToolbarButton(
     readerButtons.clear();
   };
 
+  const clearVtabSlot = () => {
+    vtabSlot?.remove();
+    vtabSlot = vtabBtn = vtabIconHost = vtabStatusEl = null;
+    lastVtabActive = null;
+  };
+
   const updateVtabVisual = () => {
     if (!vtabSlot || !vtabBtn || !vtabIconHost) return;
     const active = visible && expanded;
@@ -141,9 +150,40 @@ export function attachReaderToolbarButton(
     vtabBtn.classList.toggle("zsn-active", active);
     vtabBtn.setAttribute("aria-pressed", String(active));
     vtabBtn.title = tooltipText();
+    if (vtabStatusEl) vtabStatusEl.textContent = active ? "已展开" : "已收起";
     if (lastVtabActive !== active) {
       lastVtabActive = active;
       vtabIconHost.replaceChildren(createBrandLogoSvg(mainDoc, { size: 20, active }));
+    }
+  };
+
+  const syncVtabExpansion = (rail: HTMLElement | null) => {
+    if (!vtabSlot || !rail) return;
+    const width = typeof rail.getBoundingClientRect === "function" ? rail.getBoundingClientRect().width : 0;
+    const isExpanded = width >= 96 || Boolean(
+      rail.classList?.contains?.("expanded") || rail.classList?.contains?.("hover-expanded")
+    );
+    vtabSlot.classList.toggle("zsn-vtab-expanded", isExpanded);
+  };
+
+  const bindRailResizeObserver = (rail: HTMLElement | null) => {
+    if (observedRail === rail) return;
+    railResizeObserver?.disconnect();
+    observedRail = null;
+    if (!rail || destroyed) return;
+    const Observer = win.ResizeObserver || (globalThis as any).ResizeObserver;
+    if (typeof Observer === "function") {
+      if (!railResizeObserver) {
+        railResizeObserver = new Observer(() => {
+          if (!destroyed && observedRail) syncVtabExpansion(observedRail);
+        });
+      }
+      try {
+        railResizeObserver!.observe(rail);
+        observedRail = rail;
+      } catch {
+        // Ignore cross-compartment errors.
+      }
     }
   };
 
@@ -179,26 +219,25 @@ export function attachReaderToolbarButton(
       const rail = findVerticalSidebar(candidate);
       hasVerticalSidebar = !!rail;
       syncEdgeHandle();
+      bindRailResizeObserver(rail);
       if (!rail) {
-        vtabSlot?.remove();
-        vtabSlot = vtabBtn = vtabIconHost = null;
-        lastVtabActive = null;
+        clearVtabSlot();
         return false;
-      }
-
-      // While the companion pane is hidden (e.g. startup or Add-ons Manager tab), wait until
-      // Ethereal Style finishes populating .v-tab-container before inserting our hidden slot.
-      const hasForeignChild = Array.from(rail.children).some(child => child !== vtabSlot);
-      if (!visible && !hasForeignChild) {
-        return true;
       }
 
       if (vtabSlot && vtabSlot.isConnected && rail.contains(vtabSlot)) {
         positionVtabSlot(rail, vtabSlot);
+        syncVtabExpansion(rail);
         return true;
       }
 
-      vtabSlot?.remove();
+      clearVtabSlot();
+      // While the companion pane is hidden (e.g. startup or Add-ons Manager tab), wait until
+      // Ethereal Style finishes populating .v-tab-container before inserting our hidden slot.
+      if (!visible && !rail.children.length) {
+        return true;
+      }
+
       const slot = createHtml(mainDoc, "div", "zsn-vtab-slot");
       slot.id = VTAB_SLOT_ID;
 
@@ -209,8 +248,9 @@ export function attachReaderToolbarButton(
       const iconHost = createHtml(mainDoc, "span", "zsn-vtab-icon");
       const label = createHtml(mainDoc, "span", "zsn-vtab-label");
       label.textContent = "伴读笔记";
+      const statusEl = createHtml(mainDoc, "span", "zsn-vtab-status");
 
-      btn.append(iconHost, label);
+      btn.append(iconHost, label, statusEl);
       btn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -223,7 +263,8 @@ export function attachReaderToolbarButton(
       vtabSlot = slot;
       vtabBtn = btn;
       vtabIconHost = iconHost;
-      lastVtabActive = null;
+      vtabStatusEl = statusEl;
+      syncVtabExpansion(rail);
       updateVtabVisual();
       // Avoid showing duplicate toggle inside the reader top toolbar when mounted on the left rail
       clearReaderButtons();
@@ -379,9 +420,9 @@ export function attachReaderToolbarButton(
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      bindRailResizeObserver(null);
       cleanup.runAll();
-      vtabSlot?.remove();
-      vtabSlot = vtabBtn = vtabIconHost = null;
+      clearVtabSlot();
       try {
         z?.Reader?.unregisterEventListener?.("renderToolbar", renderToolbarHandler);
       } catch {

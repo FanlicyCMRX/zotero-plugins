@@ -33,9 +33,12 @@ import { readPngScene } from "../image/pngScene";
 import { rasterizeFormula, type RenderedFormula } from "../image/formula";
 import { createInteractiveMathPreview } from "./mathPreview";
 import {
+  buildCanvasFont,
+  cloneObject,
   cloneScene,
   computeMoveSnap,
   computeResizeSnap,
+  constrainAxisMove,
   createEmptyScene,
   createObjectId,
   exportSceneToPngBytes,
@@ -44,6 +47,7 @@ import {
   hitTestHandle,
   hitTestObject,
   isPointShape,
+  measureTextBox,
   moveObject,
   renderAlignmentGuides,
   renderSceneObjects,
@@ -51,6 +55,11 @@ import {
   resizeObjectByHandle,
   SceneHistory,
   simplifyPoints,
+  snapLineEndpointAngle,
+  TEXT_FONT_FAMILY,
+  TEXT_LINE_HEIGHT,
+  TEXT_PAD_X,
+  TEXT_PAD_Y,
   type AlignmentGuide,
   type ResizeHandle,
   type SceneViewTransform,
@@ -99,7 +108,7 @@ const ALL_SHAPES = SHAPE_GROUPS.flatMap(g => g.items);
 
 const COLOR_SWATCHES = [
   "#1d1d1f", "#ffffff", "#ef4444", "#f97316", "#eab308",
-  "#22c55e", "#007aff", "#6366f1", "#a855f7", "#64748b",
+  "#22c55e", "#27272a", "#6366f1", "#a855f7", "#64748b",
 ];
 
 const STROKE_WIDTHS = [1, 2, 3, 5, 8];
@@ -200,9 +209,17 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   let activeGuides: AlignmentGuide[] = [];
   let stageW = 0;
   let stageH = 0;
+  let stageRectCache: DOMRect | null = null;
+  let clipboardObj: ImageSceneObject | null = null;
+  let pasteCount = 0;
+  let hudTimer: ReturnType<typeof setTimeout> | null = null;
+  let liveHudText: string | null = null;
+  let lastPointerClient: { x: number; y: number } | null = null;
 
   // Inline text & Word-style formula drawer state
   let editingTextId: string | null = null;
+  let editingTextIsNew = false;
+  let editingTextSnapshot: ImageTextObject | null = null;
   let editingFormulaId: string | null = null;
   let activeSymbolGroupId = MATH_SYMBOL_GROUPS[0]?.id || "basic";
   let activeStructureId = MATH_STRUCTURE_CATEGORIES[0]?.id || "fraction";
@@ -211,9 +228,18 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   // Canvas pointer drag state
   let canvasAction:
     | { kind: "pan"; startX: number; startY: number; startTx: number; startTy: number }
-    | { kind: "move"; id: string; startScene: { x: number; y: number }; snapshot: ImageScene; moved: boolean }
+    | {
+        kind: "move";
+        sourceId: string;
+        activeId: string;
+        copyId: string | null;
+        startScene: { x: number; y: number };
+        snapshot: ImageScene;
+        moved: boolean;
+      }
     | { kind: "resize"; id: string; handle: ResizeHandle; startObj: ImageSceneObject; snapshot: ImageScene; moved: boolean }
     | { kind: "draw"; obj: ImageShapeObject; startScene: { x: number; y: number } }
+    | { kind: "draw-text"; startScene: { x: number; y: number }; currentScene: { x: number; y: number }; dragged: boolean }
     | null = null;
 
   // 120fps GPU window drag / resize state (caches viewport bounds once on mousedown)
@@ -343,8 +369,8 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   }
   shapeToolWrap.append(shapeToolBtn, shapePopover);
 
-  const arrowQuickBtn = makeToolBtn("箭头", "快速绘制箭头", ["M4 20 20 4", "M13 4h7v7"]);
-  const highlightQuickBtn = makeToolBtn("高亮", "半透明高亮标注框", ["M4 7h16v10H4z", "M7 12h10"]);
+  const arrowQuickBtn = makeToolBtn("箭头", "快速绘制箭头 (A)", ["M4 20 20 4", "M13 4h7v7"]);
+  const highlightQuickBtn = makeToolBtn("高亮", "半透明高亮标注框 (H)", ["M4 7h16v10H4z", "M7 12h10"]);
   const sep2 = createHtml(doc, "span", "zsn-is-tool-sep");
   const textToolBtn = makeToolBtn("文本框", "插入文本框 (T)", ["M4 6h16", "M12 6v13", "M9 19h6"]);
   const formulaToolBtn = makeToolBtn("公式", "打开公式助手插入 LaTeX 公式 (F)", ["M5 6h14", "M9 6v13", "M15 6v10a3 3 0 0 0 3 3"]);
@@ -376,7 +402,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   const dupBtn = createHtml(doc, "button", "zsn-is-mini-btn");
   dupBtn.type = "button";
   dupBtn.textContent = "复制";
-  dupBtn.title = "复制选中对象 (Ctrl+D)";
+  dupBtn.title = "复制选中对象 (Ctrl+D / Ctrl+C/V / Ctrl+拖拽)";
   const delBtn = createHtml(doc, "button", "zsn-is-mini-btn zsn-danger");
   delBtn.type = "button";
   delBtn.textContent = "删除";
@@ -389,9 +415,14 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   const body = createHtml(doc, "div", "zsn-is-body");
   const stageWrap = createHtml(doc, "div", "zsn-is-stage-wrap");
   const canvas = createHtml(doc, "canvas", "zsn-is-canvas");
+  const ctx = canvas.getContext("2d");
   const textOverlay = createHtml(doc, "textarea", "zsn-is-text-overlay");
   textOverlay.hidden = true;
+  textOverlay.placeholder = "输入文字…";
   textOverlay.setAttribute("spellcheck", "false");
+  const hudPill = createHtml(doc, "div", "zsn-is-hud-pill");
+  hudPill.hidden = true;
+  hudPill.setAttribute("aria-live", "polite");
 
   // Word-style Floating Formula Drawer (borrowing full mathCatalog UX!)
   const formulaDrawer = createHtml(doc, "div", "zsn-is-formula-drawer");
@@ -467,7 +498,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   formulaDrawer.append(fdHeader, fdSymSection, fdStructSection, fdComposerWrap);
 
   const stageHint = createHtml(doc, "div", "zsn-is-stage-hint");
-  stageHint.textContent = "双击文字或公式编辑 · Ctrl+滚轮缩放 · 空格拖动画布";
+  stageHint.textContent = "Ctrl+C/V 复制粘贴 · Ctrl+拖拽 复制 · Ctrl+Shift+拖拽 对齐复制 · 双击编辑";
 
   const zoomBar = createHtml(doc, "div", "zsn-is-zoom-bar");
   const dimLabel = createHtml(doc, "span", "zsn-is-dim-label");
@@ -487,7 +518,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   zoomFitBtn.title = "适应窗口 (Ctrl+0)";
   zoomBar.append(dimLabel, zoomOutBtn, zoomPct, zoomInBtn, zoomFitBtn);
 
-  stageWrap.append(canvas, textOverlay, formulaDrawer, stageHint, zoomBar);
+  stageWrap.append(canvas, textOverlay, hudPill, formulaDrawer, stageHint, zoomBar);
 
   // Right Contextual PPT Style Inspector (with solid swatches & custom font size input!)
   const inspector = createHtml(doc, "div", "zsn-is-inspector");
@@ -526,7 +557,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     customWrap.title = "自定义颜色";
     const custom = createHtml(doc, "input", "zsn-is-color-input");
     custom.type = "color";
-    custom.value = "#007aff";
+    custom.value = "#27272a";
     const customGlyph = createHtml(doc, "span", "zsn-is-color-plus");
     customGlyph.textContent = "+";
     cleanup.addListener(custom, "input", () => onPick(custom.value));
@@ -668,7 +699,23 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     if (obj?.kind === "formula") openFormulaEditor(obj);
   });
   fontStyleRow.append(boldBtn, italicBtn, editFormulaBtn);
-  fontCard.append(fontHdr, fontStepper, fontStyleRow);
+
+  const alignRow = createHtml(doc, "div", "zsn-is-seg-row");
+  const alignDefs: Array<{ id: "left" | "center" | "right"; label: string }> = [
+    { id: "left", label: "左对齐" },
+    { id: "center", label: "居中" },
+    { id: "right", label: "右对齐" },
+  ];
+  const alignBtns = new Map<"left" | "center" | "right", HTMLButtonElement>();
+  for (const a of alignDefs) {
+    const btn = createHtml(doc, "button", "zsn-is-seg-opt");
+    btn.type = "button";
+    btn.textContent = a.label;
+    cleanup.addListener(btn, "click", () => updateStyle({ textAlign: a.id }));
+    alignRow.appendChild(btn);
+    alignBtns.set(a.id, btn);
+  }
+  fontCard.append(fontHdr, fontStepper, fontStyleRow, alignRow);
 
   inspector.append(
     textColorCtrl.el,
@@ -784,8 +831,60 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
 
   const measureStage = () => {
     const rect = stageWrap.getBoundingClientRect();
+    stageRectCache = rect;
     stageW = Math.max(1, Math.floor(rect.width));
     stageH = Math.max(1, Math.floor(rect.height));
+  };
+
+  try {
+    const Observer = win.ResizeObserver || (globalThis as any).ResizeObserver;
+    if (Observer) {
+      const stageRO = new Observer(() => {
+        if (!openState) return;
+        measureStage();
+        if (editingTextId) syncInlineTextLayout();
+        scheduleDraw();
+      });
+      stageRO.observe(stageWrap);
+      cleanup.addObserver(stageRO);
+    }
+  } catch { /* Fallback to explicit measureStage() */ }
+
+  const showHud = (text: string | null, persist = false) => {
+    if (hudTimer !== null) {
+      clearTimeout(hudTimer);
+      hudTimer = null;
+    }
+    if (!text) {
+      if (!liveHudText) hudPill.hidden = true;
+      return;
+    }
+    hudPill.textContent = text;
+    hudPill.hidden = false;
+    if (!persist) {
+      hudTimer = setTimeout(() => {
+        hudTimer = null;
+        if (liveHudText) {
+          hudPill.textContent = liveHudText;
+          hudPill.hidden = false;
+        } else {
+          hudPill.hidden = true;
+        }
+      }, 1200);
+    }
+  };
+
+  const setLiveHud = (text: string | null) => {
+    liveHudText = text;
+    if (text) {
+      showHud(text, true);
+    } else if (hudTimer === null) {
+      hudPill.hidden = true;
+    }
+  };
+
+  const flashHud = (text: string) => {
+    showHud(text, false);
   };
 
   const scheduleDraw = () => {
@@ -830,7 +929,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   };
 
   const screenToScene = (clientX: number, clientY: number) => {
-    const rect = canvas.getBoundingClientRect();
+    const rect = stageRectCache || canvas.getBoundingClientRect();
     return {
       x: (clientX - rect.left - view.tx) / view.scale,
       y: (clientY - rect.top - view.ty) / view.scale,
@@ -838,7 +937,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   };
 
   const screenPoint = (clientX: number, clientY: number) => {
-    const rect = canvas.getBoundingClientRect();
+    const rect = stageRectCache || canvas.getBoundingClientRect();
     return { x: clientX - rect.left, y: clientY - rect.top };
   };
 
@@ -856,6 +955,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       ty: (stageH - scene.height * scale) / 2,
     };
     zoomPct.textContent = `${Math.round(view.scale * 100)}%`;
+    if (editingTextId) syncInlineTextLayout();
     scheduleDraw();
   };
 
@@ -871,12 +971,13 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       ty: py - (py - view.ty) * ratio,
     };
     zoomPct.textContent = `${Math.round(view.scale * 100)}%`;
+    if (editingTextId) syncInlineTextLayout();
     scheduleDraw();
   };
 
   const drawCanvas = () => {
     const scene = getScene();
-    if (!scene || !baseImage) return;
+    if (!scene || !baseImage || !ctx) return;
     if (!stageW || !stageH) measureStage();
     const dpr = Math.min(win.devicePixelRatio || 1, 2);
     const pxW = Math.round(stageW * dpr);
@@ -885,8 +986,6 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       canvas.width = pxW;
       canvas.height = pxH;
     }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, stageW, stageH);
 
@@ -907,6 +1006,21 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       ? [...scene.objects, canvasAction.obj]
       : scene.objects;
     renderSceneObjects(ctx, list, formulaCache, editingTextId);
+
+    if (canvasAction?.kind === "draw-text" && canvasAction.dragged) {
+      const rx = Math.min(canvasAction.startScene.x, canvasAction.currentScene.x);
+      const ry = Math.min(canvasAction.startScene.y, canvasAction.currentScene.y);
+      const rw = Math.abs(canvasAction.currentScene.x - canvasAction.startScene.x);
+      const rh = Math.max(Math.abs(canvasAction.currentScene.y - canvasAction.startScene.y), 32);
+      ctx.save();
+      ctx.strokeStyle = "#27272a";
+      ctx.lineWidth = 1.2 / view.scale;
+      ctx.setLineDash([4 / view.scale, 3 / view.scale]);
+      ctx.fillStyle = "rgba(39, 39, 42, 0.04)";
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.restore();
+    }
     ctx.restore();
 
     const sel = getSelectedObject();
@@ -935,7 +1049,14 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       syncInspector();
       return;
     }
+    const liveEditing = Boolean(editingTextId && sel.id === editingTextId && sel.kind === "text");
     const fontSizeChanged = patch.fontSize !== undefined && patch.fontSize !== sel.style.fontSize;
+    if (liveEditing) {
+      sel.style = { ...sel.style, ...patch };
+      syncInlineTextLayout();
+      syncInspector();
+      return;
+    }
     if (pushHistory) {
       commitSceneMutation(scene => {
         const target = scene.objects.find(o => o.id === sel.id);
@@ -947,11 +1068,26 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
           target.w = Math.max(32, Math.round(target.w * ratio));
           target.h = Math.max(20, Math.round(target.h * ratio));
           ensureFormulaRendered(target, true);
+        } else if (target.kind === "text") {
+          const metrics = measureTextBox(ctx, target.text, target.style, {
+            maxWidth: target.autoWidth === false ? target.w : undefined,
+            autoWidth: target.autoWidth !== false,
+          });
+          if (target.autoWidth !== false) target.w = metrics.width;
+          target.h = metrics.height;
         }
       });
     } else {
       sel.style = { ...sel.style, ...patch };
       if (sel.kind === "formula") ensureFormulaRendered(sel, fontSizeChanged);
+      else if (sel.kind === "text") {
+        const metrics = measureTextBox(ctx, sel.text, sel.style, {
+          maxWidth: sel.autoWidth === false ? sel.w : undefined,
+          autoWidth: sel.autoWidth !== false,
+        });
+        if (sel.autoWidth !== false) sel.w = metrics.width;
+        sel.h = metrics.height;
+      }
       scheduleDraw();
       syncInspector();
     }
@@ -1003,6 +1139,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     fontCard.hidden = !(isText || isFormula);
     boldBtn.hidden = isFormula;
     italicBtn.hidden = isFormula;
+    alignRow.hidden = isFormula || !isText;
     editFormulaBtn.hidden = !(sel?.kind === "formula");
     fillColorCtrl.el.hidden = Boolean(
       isLine ||
@@ -1014,6 +1151,8 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     textColorCtrl.sync(style.textColor ?? (isFormula ? "#1d1d1f" : "#ef4444"));
     for (const [w, btn] of widthBtns) btn.classList.toggle("zsn-active", style.strokeWidth === w);
     for (const [d, btn] of dashBtns) btn.classList.toggle("zsn-active", style.dash === d);
+    const align = style.textAlign ?? "left";
+    for (const [a, btn] of alignBtns) btn.classList.toggle("zsn-active", a === align);
     if (doc.activeElement !== fontSizeInput) {
       fontSizeInput.value = String(style.fontSize ?? (isFormula ? 26 : 22));
     }
@@ -1046,54 +1185,153 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     syncInspector();
   };
 
-  // ── Inline Text Editing ───────────────────────────────────────────────────────
-  const openInlineText = (obj: ImageTextObject) => {
-    editingTextId = obj.id;
-    selectedId = obj.id;
-    formulaDrawer.hidden = true;
-    const rect = canvas.getBoundingClientRect();
-    const stageRect = stageWrap.getBoundingClientRect();
-    const x = rect.left - stageRect.left + view.tx + obj.x * view.scale;
-    const y = rect.top - stageRect.top + view.ty + obj.y * view.scale;
-    const w = Math.max(100, obj.w * view.scale);
-    const h = Math.max(38, obj.h * view.scale);
-    textOverlay.hidden = false;
+  // ── Seamless WYSIWYG Inline Text Editing (Excalidraw / Figma Pattern) ─────────
+  const syncInlineTextLayout = () => {
+    if (!editingTextId) return;
+    const obj = getScene()?.objects.find(o => o.id === editingTextId && o.kind === "text") as ImageTextObject | undefined;
+    if (!obj) return;
+    const autoW = obj.autoWidth !== false;
+    const metrics = measureTextBox(ctx, textOverlay.value, obj.style, {
+      maxWidth: autoW ? undefined : obj.w,
+      minWidth: Math.max(64, (obj.style.fontSize ?? 22) * 3.2),
+      autoWidth: autoW,
+    });
+    if (autoW) obj.w = metrics.width;
+    obj.h = metrics.height;
+
+    const fs = obj.style.fontSize ?? 22;
+    const scaledFs = fs * view.scale;
+    const scaledPadX = TEXT_PAD_X * view.scale;
+    const scaledPadY = TEXT_PAD_Y * view.scale;
+    const x = view.tx + obj.x * view.scale;
+    const y = view.ty + obj.y * view.scale;
+    const w = Math.max(24, obj.w * view.scale);
+    const h = Math.max(scaledFs * TEXT_LINE_HEIGHT + scaledPadY * 2, obj.h * view.scale);
+
     Object.assign(textOverlay.style, {
-      left: `${Math.round(x)}px`,
-      top: `${Math.round(y)}px`,
-      width: `${Math.round(w)}px`,
-      height: `${Math.round(h)}px`,
-      fontSize: `${Math.max(12, Math.round((obj.style.fontSize ?? 22) * view.scale))}px`,
+      left: `${x.toFixed(2)}px`,
+      top: `${y.toFixed(2)}px`,
+      width: `${w.toFixed(2)}px`,
+      height: `${h.toFixed(2)}px`,
+      padding: `${scaledPadY.toFixed(2)}px ${scaledPadX.toFixed(2)}px`,
+      fontFamily: TEXT_FONT_FAMILY,
+      fontSize: `${scaledFs.toFixed(2)}px`,
+      lineHeight: String(TEXT_LINE_HEIGHT),
       fontWeight: obj.style.bold ? "700" : "400",
       fontStyle: obj.style.italic ? "italic" : "normal",
+      textAlign: obj.style.textAlign ?? "left",
       color: obj.style.textColor ?? "#ef4444",
+      opacity: String(obj.style.opacity ?? 1),
+      whiteSpace: autoW ? "pre" : "pre-wrap",
+      transform: obj.rotation ? `rotate(${obj.rotation}rad)` : "",
+      transformOrigin: "center center",
     });
+    textOverlay.style.setProperty("background", obj.style.fill || "transparent", "important");
+  };
+
+  const openInlineText = (obj: ImageTextObject, isNew = false) => {
+    editingTextId = obj.id;
+    editingTextIsNew = isNew;
+    editingTextSnapshot = isNew ? null : cloneObject(obj);
+    selectedId = obj.id;
+    formulaDrawer.hidden = true;
     textOverlay.value = obj.text;
-    textOverlay.focus();
-    textOverlay.select();
+    textOverlay.hidden = false;
+    syncInlineTextLayout();
+    syncUI();
     scheduleDraw();
+    textOverlay.focus();
+    if (!isNew && obj.text) {
+      try {
+        textOverlay.setSelectionRange(obj.text.length, obj.text.length);
+      } catch {}
+    }
   };
 
   const commitInlineText = (cancel = false) => {
     if (!editingTextId) return;
     const id = editingTextId;
+    const isNew = editingTextIsNew;
+    const snap = editingTextSnapshot;
     editingTextId = null;
+    editingTextIsNew = false;
+    editingTextSnapshot = null;
     const nextText = textOverlay.value;
     textOverlay.hidden = true;
-    if (!cancel && history) {
-      const existing = history.current.objects.find(o => o.id === id) as ImageTextObject | undefined;
-      if (existing) {
-        if (!nextText.trim()) {
-          commitSceneMutation(scene => {
-            scene.objects = scene.objects.filter(o => o.id !== id);
-          });
-          if (selectedId === id) selectedId = null;
-        } else if (nextText !== existing.text) {
-          commitSceneMutation(scene => {
-            const target = scene.objects.find(o => o.id === id) as ImageTextObject | undefined;
-            if (target) target.text = nextText;
-          });
+    if (!history) {
+      syncUI();
+      scheduleDraw();
+      return;
+    }
+
+    if (cancel) {
+      if (isNew) {
+        history.current.objects = history.current.objects.filter(o => o.id !== id);
+        if (selectedId === id) selectedId = null;
+      } else if (snap) {
+        const idx = history.current.objects.findIndex(o => o.id === id);
+        if (idx >= 0) history.current.objects[idx] = snap;
+      }
+      syncUI();
+      scheduleDraw();
+      return;
+    }
+
+    const existing = history.current.objects.find(o => o.id === id && o.kind === "text") as ImageTextObject | undefined;
+    if (!existing) {
+      syncUI();
+      scheduleDraw();
+      return;
+    }
+    if (!nextText.trim()) {
+      if (isNew) {
+        history.current.objects = history.current.objects.filter(o => o.id !== id);
+        if (selectedId === id) selectedId = null;
+      } else {
+        commitSceneMutation(scene => {
+          scene.objects = scene.objects.filter(o => o.id !== id);
+        });
+        if (selectedId === id) selectedId = null;
+      }
+      syncUI();
+      scheduleDraw();
+      return;
+    }
+
+    const autoW = existing.autoWidth !== false;
+    const metrics = measureTextBox(ctx, nextText, existing.style, {
+      maxWidth: autoW ? undefined : existing.w,
+      minWidth: Math.max(48, (existing.style.fontSize ?? 22) * 2),
+      autoWidth: autoW,
+    });
+    if (isNew) {
+      const committed = cloneScene(history.current);
+      const target = committed.objects.find(o => o.id === id && o.kind === "text") as ImageTextObject | undefined;
+      if (target) {
+        target.text = nextText;
+        target.w = autoW ? metrics.width : existing.w;
+        target.h = metrics.height;
+      }
+      history.current.objects = history.current.objects.filter(o => o.id !== id);
+      history.push(committed);
+      selectedId = id;
+    } else {
+      const styleChanged = snap && JSON.stringify(snap.style) !== JSON.stringify(existing.style);
+      const changed = !snap || nextText !== snap.text || styleChanged ||
+        metrics.height !== snap.h || (autoW && metrics.width !== snap.w);
+      if (changed) {
+        const committed = cloneScene(history.current);
+        const target = committed.objects.find(o => o.id === id && o.kind === "text") as ImageTextObject | undefined;
+        if (target) {
+          target.text = nextText;
+          target.w = autoW ? metrics.width : existing.w;
+          target.h = metrics.height;
         }
+        if (snap) {
+          const idx = history.current.objects.findIndex(o => o.id === id);
+          if (idx >= 0) history.current.objects[idx] = snap;
+        }
+        history.push(committed);
       }
     }
     syncUI();
@@ -1169,7 +1407,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     scheduleDraw();
   };
 
-  // ── Object Actions ────────────────────────────────────────────────────────────
+  // ── Object Actions & Clipboard ────────────────────────────────────────────────
   const deleteSelected = () => {
     if (!selectedId || !history) return;
     const id = selectedId;
@@ -1177,16 +1415,52 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     commitSceneMutation(s => { s.objects = s.objects.filter(o => o.id !== id); });
   };
 
+  const copySelected = () => {
+    const sel = getSelectedObject();
+    if (!sel) return;
+    clipboardObj = cloneObject(sel);
+    pasteCount = 0;
+    flashHud("已复制");
+  };
+
+  const cutSelected = () => {
+    const sel = getSelectedObject();
+    if (!sel) return;
+    clipboardObj = cloneObject(sel);
+    pasteCount = 0;
+    deleteSelected();
+    flashHud("已剪切");
+  };
+
+  const pasteClipboard = () => {
+    const scene = getScene();
+    if (!clipboardObj || !scene) return;
+    pasteCount++;
+    const copy = cloneObject(clipboardObj);
+    copy.id = createObjectId();
+    const rawOffset = 18 * pasteCount;
+    const b = getObjectBounds(copy);
+    const dx = Math.min(rawOffset, Math.max(0, scene.width - (b.x + b.w) - 8));
+    const dy = Math.min(rawOffset, Math.max(0, scene.height - (b.y + b.h) - 8));
+    moveObject(copy, dx || (b.x > 24 ? -18 : 0), dy || (b.y > 24 ? -18 : 0));
+    commitSceneMutation(s => { s.objects.push(copy); });
+    selectedId = copy.id;
+    syncUI();
+    scheduleDraw();
+    flashHud("已粘贴");
+  };
+
   const duplicateSelected = () => {
     const sel = getSelectedObject();
     if (!sel) return;
-    const copy: ImageSceneObject = JSON.parse(JSON.stringify(sel));
+    const copy = cloneObject(sel);
     copy.id = createObjectId();
     moveObject(copy, 18, 18);
     commitSceneMutation(s => { s.objects.push(copy); });
     selectedId = copy.id;
     syncUI();
     scheduleDraw();
+    flashHud("已复制副本");
   };
 
   const reorderSelected = (delta: 1 | -1) => {
@@ -1275,6 +1549,14 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       win.cancelAnimationFrame?.(rafId);
       rafId = null;
     }
+    if (hudTimer !== null) {
+      clearTimeout(hudTimer);
+      hudTimer = null;
+    }
+    liveHudText = null;
+    hudPill.hidden = true;
+    lastPointerClient = null;
+    stageRectCache = null;
     const prevToken = session?.token;
     session = null;
     originalBytes = null;
@@ -1334,17 +1616,19 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
 
   cleanup.addListener(undoBtn, "click", () => {
     if (!history?.undo()) return;
-    selectedId = null;
+    if (selectedId && !history.current.objects.some(o => o.id === selectedId)) selectedId = null;
     prefetchAllFormulas();
     syncUI();
     scheduleDraw();
+    flashHud("已撤销");
   });
   cleanup.addListener(redoBtn, "click", () => {
     if (!history?.redo()) return;
-    selectedId = null;
+    if (selectedId && !history.current.objects.some(o => o.id === selectedId)) selectedId = null;
     prefetchAllFormulas();
     syncUI();
     scheduleDraw();
+    flashHud("已重做");
   });
   cleanup.addListener(resetBtn, "click", () => {
     const scene = getScene();
@@ -1416,9 +1700,24 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   cleanup.addListener(formulaApplyBtn, "click", () => { void applyFormulaFromDrawer(); });
   cleanup.addListener(fdCloseBtn, "click", () => closeFormulaDrawer());
 
-  // Inline textarea IME + commit
+  // Prevent inspector buttons from stealing focus & prematurely closing inline text editing
+  cleanup.addListener(inspector, "mousedown", ev => {
+    if (!editingTextId) return;
+    const target = ev.target as HTMLElement | null;
+    if (!target || target.tagName === "INPUT" || target.closest("label")) return;
+    ev.preventDefault();
+  });
+
+  // Inline textarea IME + live auto-resize + commit
   cleanup.addListener(textOverlay, "compositionstart", () => { imeComposing = true; });
-  cleanup.addListener(textOverlay, "compositionend", () => { imeComposing = false; });
+  cleanup.addListener(textOverlay, "compositionend", () => {
+    imeComposing = false;
+    syncInlineTextLayout();
+  });
+  cleanup.addListener(textOverlay, "input", () => {
+    if (imeComposing) return;
+    syncInlineTextLayout();
+  });
   cleanup.addListener(textOverlay, "keydown", ev => {
     const e = ev as KeyboardEvent;
     if (imeComposing || e.isComposing || e.keyCode === 229) return;
@@ -1469,7 +1768,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
             kind: "resize",
             id: sel.id,
             handle,
-            startObj: JSON.parse(JSON.stringify(sel)),
+            startObj: cloneObject(sel),
             snapshot: cloneScene(history.current),
             moved: false,
           };
@@ -1489,16 +1788,19 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
             kind: "resize",
             id: hit.id,
             handle: borderHandle,
-            startObj: JSON.parse(JSON.stringify(hit)),
+            startObj: cloneObject(hit),
             snapshot: cloneScene(history.current),
             moved: false,
           };
           return;
         }
-        canvas.style.cursor = "move";
+        lastPointerClient = { x: e.clientX, y: e.clientY };
+        canvas.style.cursor = e.ctrlKey || e.metaKey ? "copy" : "move";
         canvasAction = {
           kind: "move",
-          id: hit.id,
+          sourceId: hit.id,
+          activeId: hit.id,
+          copyId: null,
           startScene: spt,
           snapshot: cloneScene(history.current),
           moved: false,
@@ -1508,23 +1810,12 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     }
 
     if (activeTool === "text") {
-      const style = defaultStyleForTool("text", activeStyle);
-      const newText: ImageTextObject = {
-        id: createObjectId(),
-        kind: "text",
-        x: Math.round(spt.x),
-        y: Math.round(spt.y),
-        w: 180,
-        h: 44,
-        rotation: 0,
-        text: "点击输入文字",
-        style,
+      canvasAction = {
+        kind: "draw-text",
+        startScene: spt,
+        currentScene: spt,
+        dragged: false,
       };
-      commitSceneMutation(s => { s.objects.push(newText); });
-      activeTool = "select";
-      canvas.style.cursor = "default";
-      syncUI();
-      openInlineText(newText);
       return;
     }
 
@@ -1657,26 +1948,16 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       scheduleDraw();
       return;
     }
+    lastPointerClient = { x: e.clientX, y: e.clientY };
     const spt = screenToScene(e.clientX, e.clientY);
     if (act.kind === "move") {
-      const dx = spt.x - act.startScene.x;
-      const dy = spt.y - act.startScene.y;
-      if (Math.hypot(dx, dy) > 1) act.moved = true;
-      const orig = act.snapshot.objects.find(o => o.id === act.id);
-      const cur = history.current.objects.find(o => o.id === act.id);
-      if (orig && cur) {
-        const moved: ImageSceneObject = JSON.parse(JSON.stringify(orig));
-        moveObject(moved, dx, dy);
-        if (snapEnabled && !e.altKey) {
-          const snap = computeMoveSnap(history.current, moved, view.scale, 6);
-          if (snap.dx || snap.dy) moveObject(moved, snap.dx, snap.dy);
-          activeGuides = snap.guides;
-        } else {
-          activeGuides = [];
-        }
-        Object.assign(cur, moved);
-        scheduleDraw();
+      applyMoveDrag(act, spt, e.ctrlKey || e.metaKey, e.shiftKey, e.altKey);
+    } else if (act.kind === "draw-text") {
+      act.currentScene = spt;
+      if (Math.hypot((spt.x - act.startScene.x) * view.scale, (spt.y - act.startScene.y) * view.scale) > 8) {
+        act.dragged = true;
       }
+      scheduleDraw();
     } else if (act.kind === "resize") {
       act.moved = true;
       canvas.style.cursor = act.handle === "rotate"
@@ -1690,6 +1971,14 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       } else {
         activeGuides = [];
       }
+      if (updated.kind === "text" && act.handle !== "rotate") {
+        updated.autoWidth = false;
+        const metrics = measureTextBox(ctx, updated.text, updated.style, {
+          maxWidth: updated.w,
+          autoWidth: false,
+        });
+        updated.h = Math.max(updated.h, metrics.height);
+      }
       const idx = history.current.objects.findIndex(o => o.id === act.id);
       if (idx >= 0) {
         history.current.objects[idx] = updated;
@@ -1700,7 +1989,7 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       if (obj.shape === "freehand") {
         obj.points!.push(spt);
       } else if (isPointShape(obj.shape)) {
-        obj.points![1] = spt;
+        obj.points![1] = e.shiftKey ? snapLineEndpointAngle(act.startScene, spt) : spt;
       } else {
         const dx = spt.x - act.startScene.x;
         const dy = spt.y - act.startScene.y;
@@ -1715,6 +2004,70 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       scheduleDraw();
     }
   }, true);
+
+  function applyMoveDrag(
+    act: Extract<NonNullable<typeof canvasAction>, { kind: "move" }>,
+    spt: { x: number; y: number },
+    wantsCopy: boolean,
+    wantsAxisLock: boolean,
+    altKey: boolean
+  ) {
+    if (!history) return;
+    const rawDx = spt.x - act.startScene.x;
+    const rawDy = spt.y - act.startScene.y;
+    if (Math.hypot(rawDx, rawDy) > 1) act.moved = true;
+
+    const orig = act.snapshot.objects.find(o => o.id === act.sourceId);
+    if (!orig) return;
+
+    if (wantsCopy && !act.copyId) {
+      const srcIdx = history.current.objects.findIndex(o => o.id === act.sourceId);
+      if (srcIdx >= 0) history.current.objects[srcIdx] = cloneObject(orig);
+      const dup = cloneObject(orig);
+      dup.id = createObjectId();
+      history.current.objects.push(dup);
+      act.copyId = dup.id;
+      act.activeId = dup.id;
+      selectedId = dup.id;
+    } else if (!wantsCopy && act.copyId) {
+      history.current.objects = history.current.objects.filter(o => o.id !== act.copyId);
+      act.copyId = null;
+      act.activeId = act.sourceId;
+      selectedId = act.sourceId;
+    }
+
+    let dx = rawDx;
+    let dy = rawDy;
+    let lockAxis: "x" | "y" | undefined;
+    if (wantsAxisLock) {
+      const locked = constrainAxisMove(rawDx, rawDy);
+      dx = locked.dx;
+      dy = locked.dy;
+      lockAxis = locked.axis;
+    }
+
+    const moved = cloneObject(orig);
+    moved.id = act.activeId;
+    moveObject(moved, dx, dy);
+    if (snapEnabled && !altKey) {
+      const snap = computeMoveSnap(history.current, moved, view.scale, 6, lockAxis ? { lockAxis } : undefined);
+      if (snap.dx || snap.dy) moveObject(moved, snap.dx, snap.dy);
+      activeGuides = snap.guides;
+    } else {
+      activeGuides = [];
+    }
+
+    const activeIdx = history.current.objects.findIndex(o => o.id === act.activeId);
+    if (activeIdx >= 0) history.current.objects[activeIdx] = moved;
+
+    canvas.style.cursor = wantsCopy ? "copy" : "move";
+    if (wantsCopy && wantsAxisLock) setLiveHud("对齐复制拖拽");
+    else if (wantsCopy) setLiveHud("复制拖拽");
+    else if (wantsAxisLock) setLiveHud(lockAxis === "x" ? "水平对齐拖拽" : "垂直对齐拖拽");
+    else setLiveHud(null);
+
+    scheduleDraw();
+  }
 
   // Live hover cursor on canvas (shows directional resize cursors on borders/handles & move cursor on objects)
   cleanup.addListener(canvas, "mousemove", ev => {
@@ -1757,15 +2110,55 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       activeGuides = [];
       scheduleDraw();
     }
+    setLiveHud(null);
     canvas.style.cursor = activeTool === "select" ? "default" : activeTool === "text" ? "text" : "crosshair";
 
     if (act.kind === "move" || act.kind === "resize") {
       if (act.moved) {
+        const copied = act.kind === "move" && Boolean(act.copyId);
         const next = cloneScene(history.current);
         history.reset(act.snapshot);
         history.push(next);
         syncUI();
+        if (copied) flashHud("已复制并放置");
+      } else if (act.kind === "move" && act.copyId) {
+        history.current.objects = history.current.objects.filter(o => o.id !== act.copyId);
+        selectedId = act.sourceId;
+        syncUI();
+        scheduleDraw();
       }
+    } else if (act.kind === "draw-text") {
+      const style = defaultStyleForTool("text", activeStyle);
+      const baseMetrics = measureTextBox(ctx, "", style, { autoWidth: !act.dragged });
+      const newText: ImageTextObject = act.dragged
+        ? {
+            id: createObjectId(),
+            kind: "text",
+            x: Math.round(Math.min(act.startScene.x, act.currentScene.x)),
+            y: Math.round(Math.min(act.startScene.y, act.currentScene.y)),
+            w: Math.max(80, Math.round(Math.abs(act.currentScene.x - act.startScene.x))),
+            h: baseMetrics.height,
+            rotation: 0,
+            text: "",
+            autoWidth: false,
+            style,
+          }
+        : {
+            id: createObjectId(),
+            kind: "text",
+            x: Math.round(act.startScene.x),
+            y: Math.round(act.startScene.y - baseMetrics.height / 2),
+            w: baseMetrics.width,
+            h: baseMetrics.height,
+            rotation: 0,
+            text: "",
+            autoWidth: true,
+            style,
+          };
+      history.current.objects.push(newText);
+      activeTool = "select";
+      canvas.style.cursor = "default";
+      openInlineText(newText, true);
     } else if (act.kind === "draw") {
       const obj = act.obj;
       if (obj.shape === "freehand" && obj.points) {
@@ -1803,6 +2196,10 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
       canvas.style.cursor = "grab";
       return;
     }
+    if (canvasAction?.kind === "move" && lastPointerClient && (e.key === "Control" || e.key === "Meta" || e.key === "Shift" || e.key === "Alt")) {
+      applyMoveDrag(canvasAction, screenToScene(lastPointerClient.x, lastPointerClient.y), e.ctrlKey || e.metaKey, e.shiftKey, e.altKey);
+      return;
+    }
     if (e.key === "Escape") {
       if (!inField) {
         e.preventDefault();
@@ -1823,27 +2220,58 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
     if (inField) return;
 
     const k = e.key.toLowerCase();
-    if ((e.ctrlKey || e.metaKey) && k === "z" && !e.shiftKey) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && k === "z" && !e.shiftKey) {
       e.preventDefault(); e.stopPropagation();
       undoBtn.click();
-    } else if ((e.ctrlKey || e.metaKey) && (k === "y" || (k === "z" && e.shiftKey))) {
+    } else if (mod && (k === "y" || (k === "z" && e.shiftKey))) {
       e.preventDefault(); e.stopPropagation();
       redoBtn.click();
-    } else if ((e.ctrlKey || e.metaKey) && k === "d" && selectedId) {
+    } else if (mod && k === "c" && selectedId) {
+      e.preventDefault(); e.stopPropagation();
+      copySelected();
+    } else if (mod && k === "x" && selectedId) {
+      e.preventDefault(); e.stopPropagation();
+      cutSelected();
+    } else if (mod && k === "v" && clipboardObj) {
+      e.preventDefault(); e.stopPropagation();
+      pasteClipboard();
+    } else if (mod && k === "d" && selectedId) {
       e.preventDefault(); e.stopPropagation();
       duplicateSelected();
-    } else if ((e.ctrlKey || e.metaKey) && k === "0") {
+    } else if (mod && k === "0") {
       e.preventDefault(); e.stopPropagation();
       fitToStage();
+    } else if (mod && (k === "=" || k === "+")) {
+      e.preventDefault(); e.stopPropagation();
+      zoomAt(1.18);
+    } else if (mod && k === "-") {
+      e.preventDefault(); e.stopPropagation();
+      zoomAt(0.85);
+    } else if (e.key === "Enter" && selectedId) {
+      const sel = getSelectedObject();
+      if (sel?.kind === "text") {
+        e.preventDefault(); e.stopPropagation();
+        openInlineText(sel, false);
+      } else if (sel?.kind === "formula") {
+        e.preventDefault(); e.stopPropagation();
+        openFormulaEditor(sel);
+      }
     } else if ((e.key === "Delete" || e.key === "Backspace") && selectedId) {
       e.preventDefault(); e.stopPropagation();
       deleteSelected();
-    } else if (k === "v" && !e.ctrlKey && !e.metaKey) {
+    } else if (!mod && k === "v") {
       setActiveTool("select");
-    } else if (k === "t" && !e.ctrlKey && !e.metaKey) {
+    } else if (!mod && k === "t") {
       setActiveTool("text");
-    } else if (k === "f" && !e.ctrlKey && !e.metaKey) {
+    } else if (!mod && k === "f") {
       setActiveTool("formula");
+    } else if (!mod && k === "a") {
+      setActiveTool("arrow");
+    } else if (!mod && k === "r") {
+      setActiveTool("rect");
+    } else if (!mod && k === "h") {
+      setActiveTool("highlight");
     } else if (selectedId && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
@@ -1857,9 +2285,14 @@ export function createImageStudio(win: any, callbacks: ImageStudioCallbacks): Im
   }, true);
 
   cleanup.addListener(win, "keyup", ev => {
-    if ((ev as KeyboardEvent).key === " ") {
+    const e = ev as KeyboardEvent;
+    if (e.key === " ") {
       spacePanning = false;
       canvas.style.cursor = activeTool === "select" ? "default" : activeTool === "text" ? "text" : "crosshair";
+      return;
+    }
+    if (canvasAction?.kind === "move" && lastPointerClient && (e.key === "Control" || e.key === "Meta" || e.key === "Shift" || e.key === "Alt")) {
+      applyMoveDrag(canvasAction, screenToScene(lastPointerClient.x, lastPointerClient.y), e.ctrlKey || e.metaKey, e.shiftKey, e.altKey);
     }
   }, true);
 

@@ -165,7 +165,7 @@ test("confirmed trash clears only matching bindings and restores them on failure
   assert.equal(await trashNoteByKey({}, key, actions), "trashed");
   assert.deepEqual(calls, ["unmount", "unmount", "trash 7"]);
   assert.deepEqual(bindings(), {
-    pinMode: false, pinnedNoteStableKey: null, perPaperBindings: { c: "1:OTHER" },
+    pinMode: true, pinnedNoteStableKey: null, perPaperBindings: { c: "1:OTHER" },
   });
 });
 

@@ -4,7 +4,8 @@ import { MATH_STRUCTURE_CATEGORIES, MATH_SYMBOL_GROUPS } from "../src/ui/mathCat
 import { readPngScene, stripPrivatePngChunks, writePngScene } from "../src/image/pngScene";
 import { buildFormulaSvgDataUrl, clearFormulaCache, latexToMathML, rasterizeFormula } from "../src/image/formula";
 import {
-  cloneScene, createEmptyScene, getObjectBounds, hitTestHandle, hitTestObject, moveObject,
+  cloneObject, cloneScene, createEmptyScene, getObjectBounds, hitTestHandle, hitTestObject, moveObject,
+  constrainAxisMove, snapLineEndpointAngle, buildCanvasFont, measureTextBox, TEXT_FONT_FAMILY,
   resizeObjectByHandle, SceneHistory, simplifyPoints, exportSceneToPngBytes,
   renderSceneObjects, renderSelectionOverlay,
   getHandleCursor, computeMoveSnap, computeResizeSnap, renderAlignmentGuides,
@@ -22,6 +23,85 @@ const rect: ImageShapeObject = {
 const line: ImageShapeObject = {
   ...rect, shape: "arrow", id: "arrow", points: [{ x: 0, y: 0 }, { x: 80, y: 80 }],
 };
+
+test("object and scene clones isolate styles, point arrays and each endpoint", () => {
+  const source = { ...scene, objects: [line] };
+  const snapshot = cloneScene(source);
+  assert.notEqual(snapshot.objects, source.objects);
+  for (const copy of [cloneObject(line), snapshot.objects[0]]) {
+    assert.ok(copy.kind === "shape" && copy.points);
+    assert.deepEqual(copy, line);
+    assert.notEqual(copy, line);
+    assert.notEqual(copy.style, line.style);
+    assert.notEqual(copy.points, line.points);
+    copy.style.stroke = "blue";
+    moveObject(copy, 10, 5);
+    assert.equal(line.style.stroke, "red");
+    assert.deepEqual(line.points, [{ x: 0, y: 0 }, { x: 80, y: 80 }]);
+  }
+});
+
+test("axis lock keeps the dominant signed displacement and favors x on ties", () => {
+  assert.deepEqual(constrainAxisMove(-7, 3), { dx: -7, dy: 0, axis: "x" });
+  assert.deepEqual(constrainAxisMove(2, -9), { dx: 0, dy: -9, axis: "y" });
+  assert.deepEqual(constrainAxisMove(5, -5), { dx: 5, dy: 0, axis: "x" });
+});
+
+test("line angle snapping preserves length around a nonzero origin and handles tiny drags", () => {
+  const start = { x: 8, y: 12 }, end = { x: 12, y: 9 };
+  const snapped = snapLineEndpointAngle(start, end);
+  assert.ok(Math.abs(snapped.x - (8 + 5 * Math.cos(Math.PI / 6))) < 1e-10);
+  assert.ok(Math.abs(snapped.y - 9.5) < 1e-10);
+  assert.deepEqual(snapLineEndpointAngle(start, end, Math.PI / 2), { x: 13, y: 12 });
+  const tiny = { x: 8, y: 12 + 1e-7 };
+  const result = snapLineEndpointAngle(start, tiny);
+  assert.deepEqual(result, tiny);
+  assert.notEqual(result, tiny);
+});
+
+test("auto width uses the styled canvas font, widest paragraph and explicit blank lines", () => {
+  const style = { ...rect.style, italic: true, bold: true, fontSize: 20 };
+  const ctx = {
+    font: "", measureText(s: string) {
+      assert.equal(ctx.font, `italic bold 20px ${TEXT_FONT_FAMILY}`);
+      return { width: s.length * 8.25 };
+    },
+  } as CanvasRenderingContext2D;
+  assert.equal(buildCanvasFont(rect.style, 18), `18px ${TEXT_FONT_FAMILY}`);
+  assert.deepEqual(measureTextBox(ctx, "one two\r\n\n三\n", style, { autoWidth: true, maxWidth: 50 }), {
+    lines: ["one two", "", "三", ""], width: 70, height: 116,
+  });
+  assert.deepEqual(measureTextBox(null, "中文ab", style), { lines: ["中文ab"], width: 75, height: 35 });
+  assert.deepEqual(measureTextBox(null, "", rect.style), { lines: [""], width: 48, height: 38 });
+});
+
+test("fixed width respects words, CJK characters, long tokens and empty paragraphs", () => {
+  const style = { ...rect.style, fontSize: 10 };
+  const box = measureTextBox(null, "one two\n中文汉字\n\nabcdefg\n", style, { maxWidth: 42, minWidth: 20 });
+  assert.deepEqual(box, {
+    lines: ["one", "two", "中文汉", "字", "", "abcde", "fg", ""], width: 42, height: 116,
+  });
+  assert.deepEqual(measureTextBox(null, "中ab 文", style, { maxWidth: 42 }), {
+    lines: ["中ab", "文"], width: 48, height: 35,
+  });
+});
+
+test("text rendering uses measured line breaks and padded left, center and right anchors", () => {
+  for (const [textAlign, x] of [[undefined, 6], ["left", 6], ["center", 30], ["right", 54]] as const) {
+    const calls: unknown[] = [];
+    const ctx = {
+      save() {}, restore() {}, setLineDash() {}, translate() {}, beginPath() {}, rect() {}, clip() {},
+      measureText: (s: string) => ({ width: s.length * 10 }),
+      fillText(text: string, px: number, y: number) {
+        calls.push([text, px, y, ctx.textAlign, ctx.textBaseline, ctx.font]);
+      },
+    } as unknown as CanvasRenderingContext2D;
+    const style = { ...rect.style, strokeWidth: 0, fontSize: 20, textAlign };
+    renderSceneObjects(ctx, [{ ...rect, kind: "text", text: "ab cd", h: 80, style }], new Map());
+    const expected = [textAlign ?? "left", "top", buildCanvasFont(style)];
+    assert.deepEqual(calls, [["ab", x, 4, ...expected], ["cd", x, 31, ...expected]]);
+  }
+});
 
 test("box borders use screen pixels after rotation and knobs win at corners", () => {
   const view = { scale: 2, tx: 13, ty: -4 };
@@ -75,6 +155,23 @@ test("move snaps to canvas center, excludes self and respects zoom", () => {
   const empty = { dx: 0, dy: 0, guides: [] };
   assert.deepEqual(computeMoveSnap(alignmentScene, { ...rect }, 1), empty);
   assert.deepEqual(computeMoveSnap(alignmentScene, moving, 3), empty);
+});
+
+test("locked moves snap only along the drag axis but show exact guides on both axes", () => {
+  assert.deepEqual(computeMoveSnap(alignmentScene, moving, 1, 6, { lockAxis: "x" }), {
+    dx: -3, dy: 0, guides: [{ axis: "x", pos: 10, from: 10, to: 74 }],
+  });
+  assert.deepEqual(computeMoveSnap(alignmentScene, moving, 1, 6, { lockAxis: "y" }), {
+    dx: 0, dy: -4, guides: [{ axis: "y", pos: 30, from: 10, to: 70 }],
+  });
+  const guides = [
+    { axis: "x", pos: 10, from: 10, to: 70 },
+    { axis: "y", pos: 30, from: 10, to: 70 },
+  ];
+  assert.deepEqual(computeMoveSnap(alignmentScene, { ...moving, y: 30 }, 1, 6, { lockAxis: "x" }),
+    { dx: -3, dy: 0, guides });
+  assert.deepEqual(computeMoveSnap(alignmentScene, { ...moving, x: 10 }, 1, 6, { lockAxis: "y" }),
+    { dx: 0, dy: -4, guides });
 });
 
 test("resize snaps only dragged edges and keeps the opposite edges fixed", () => {
@@ -525,6 +622,22 @@ test("formula rasterization trims actual ink and isolates blocked or empty SVG p
   clearFormulaCache();
 });
 
+test("selection strokes the halo first and uses screen-space graphite circles", () => {
+  const strokes: unknown[] = [], radii: number[] = [];
+  const ctx = {
+    save() {}, restore() {}, setLineDash() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+    stroke() { strokes.push([ctx.strokeStyle, ctx.lineWidth]); },
+    fill() { assert.equal(ctx.fillStyle, "#ffffff"); },
+    arc(_x: number, _y: number, radius: number) { radii.push(radius); },
+  } as unknown as CanvasRenderingContext2D;
+  const view = { scale: 3, tx: 0, ty: 0 };
+  renderSelectionOverlay(ctx, rect, view);
+  renderSelectionOverlay(ctx, line, view);
+  assert.deepEqual(strokes.slice(0, 2), [["rgba(255, 255, 255, 0.85)", 2.5], ["#27272a", 1.25]]);
+  assert.deepEqual(strokes.slice(2), Array(11).fill(["#27272a", 1.5]));
+  assert.deepEqual(radii, [...Array(8).fill(4), 4.5, 4, 4]);
+});
+
 test("all shape paths, wrapped text, formula fit and selection handles render", () => {
   const calls: string[] = [];
   const ctx = new Proxy({} as CanvasRenderingContext2D, {
@@ -547,7 +660,7 @@ test("all shape paths, wrapped text, formula fit and selection handles render", 
   for (const method of ["quadraticCurveTo","bezierCurveTo","drawImage","arcTo","roundRect","ellipse"]) {
     assert.ok(calls.includes(method), method);
   }
-  assert.equal(calls.filter(v => v === "fillText").length, 2);
-  assert.equal(calls.filter(v => v === "arc").length, 3);
+  assert.equal(calls.filter(v => v === "fillText").length, 3);
+  assert.equal(calls.filter(v => v === "arc").length, 11);
   assert.equal(calls.filter(v => v === "save").length, calls.filter(v => v === "restore").length);
 });

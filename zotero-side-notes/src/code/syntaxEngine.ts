@@ -18,14 +18,22 @@ import rust from "highlight.js/lib/languages/rust";
 import go from "highlight.js/lib/languages/go";
 import r from "highlight.js/lib/languages/r";
 import markdown from "highlight.js/lib/languages/markdown";
+import tcl from "highlight.js/lib/languages/tcl";
+import awk from "highlight.js/lib/languages/awk";
+import makefile from "highlight.js/lib/languages/makefile";
 import plaintext from "highlight.js/lib/languages/plaintext";
 import type { CodeCompletionItem, CodeLanguageOption, CustomCodeGrammar } from "../types";
+import { SCIENTIFIC_BUILTIN_LANGUAGES } from "./scientificGrammars";
 
-const builtin = { python, javascript, typescript, bash, c, cpp, fortran, matlab, latex, json, yaml, xml, css, sql, java, rust, go, r, markdown, plaintext };
+const builtin = {
+  python, javascript, typescript, bash, c, cpp, fortran, matlab, latex, json, yaml, xml,
+  css, sql, java, rust, go, r, markdown, tcl, awk, makefile, plaintext,
+};
 
 const extraAliases: Record<string, string[]> = {
   python: ["py"], javascript: ["js"], typescript: ["ts"], bash: ["sh", "shell"],
   xml: ["html"], latex: ["tex"], fortran: ["f90"], markdown: ["md"], plaintext: ["txt"],
+  tcl: ["sprocess", "svisual", "inspect", "tk"], awk: ["gawk"], makefile: ["mk", "mak"],
 };
 const languages: CodeLanguageOption[] = [{ id: "auto", name: "自动识别", aliases: [] }];
 const custom = new Map<string, CustomCodeGrammar>();
@@ -34,16 +42,24 @@ for (const [id, definition] of Object.entries(builtin)) {
   const lang = hljs.getLanguage(id)!;
   const aliases = [...new Set([...(lang.aliases ?? []), ...(extraAliases[id] ?? [])])];
   hljs.registerAliases(aliases, { languageName: id });
-  languages.push({ id, name: lang.name || id, aliases });
+  const name = id === "tcl" ? "Tcl (Sentaurus Process/Visual)" : lang.name || id;
+  languages.push({ id, name, aliases });
+}
+for (const entry of SCIENTIFIC_BUILTIN_LANGUAGES) {
+  hljs.registerLanguage(entry.id, entry.definition);
+  hljs.registerAliases(entry.aliases, { languageName: entry.id });
+  // Keep plaintext last among the built-in options.
+  languages.splice(-1, 0, { id: entry.id, name: entry.name, aliases: entry.aliases });
 }
 
 export const SAMPLE_CUSTOM_GRAMMAR_JSON: string = JSON.stringify({
-  id: "qe", name: "Quantum ESPRESSO", aliases: ["pwscf"], caseInsensitive: true,
-  keywords: ["CONTROL", "SYSTEM", "ELECTRONS", "ATOMIC_SPECIES", "K_POINTS"],
-  types: ["integer", "real"], builtins: ["ecutwfc", "pseudo_dir", "calculation"],
-  literals: ["true", "false"], lineComment: "!", strings: ["'", '"'],
-  completions: ["ATOMIC_POSITIONS", "CELL_PARAMETERS", "conv_thr"],
-  rules: [{ scope: "section", pattern: "&[A-Za-z_]+" }],
+  id: "lammps", name: "LAMMPS Input", aliases: ["lmp"],
+  keywords: ["units", "dimension", "boundary", "atom_style", "pair_style", "fix", "run"],
+  types: ["metal", "real", "atomic"],
+  builtins: ["read_data", "pair_coeff", "thermo", "dump", "timestep"],
+  literals: ["yes", "no"], lineComment: "#", strings: ['"', "'"],
+  completions: ["thermo_style", "minimize", "velocity"],
+  rules: [{ scope: "variable", pattern: "\\$\\{[A-Za-z_][\\w]*\\}" }],
 }, null, 2);
 
 export function hashCodeText(code: string): string {
@@ -202,6 +218,17 @@ export function detectCodeLanguage(code: string): string {
   if (/^<(?:[a-z!?][^>]*>)/i.test(s)) return "xml";
   if (/\b(?:interface\s+\w+|(?:const|let)\s+\w+\s*:)/.test(s)) return "typescript";
   if (/\b(?:function|const|let|var)\s+\w+|=>/.test(s)) return "javascript";
+  if (/^\s*&(?:control|system|electrons|ions|cell|dos|bands|projwfc|inputpp|plot|inputph|path)\b/im.test(s)
+    || /^\s*(?:ATOMIC_SPECIES|ATOMIC_POSITIONS|K_POINTS|CELL_PARAMETERS)\b/m.test(s)) return "qe";
+  if (/\b(?:Quasistationary|CurrentPlot|EffectiveIntrinsicDensity|DriftDiffusion|HighFieldSaturation)\b/.test(s)
+    || (/\b(?:Electrode|Physics|Solve|Math|File)\s*(?:\([^)]*\))?\s*\{/.test(s)
+      && /\b(?:Grid|Doping|Current|Coupled|Goal|Voltage|Mobility|Recombination)\b/.test(s))) return "sdevice";
+  if (/\(\s*(?:sde|sdegeo|sdedr|sdepe|sdeio|sdeicwb|sdemesh):[A-Za-z0-9_-]+/.test(s)) return "sde";
+  if (/^\s*(?:ENCUT|ISMEAR|IBRION|EDIFF|EDIFFG|ISIF|LORBIT|MAGMOM|LCHARG|LWAVE)\s*=/m.test(s)) return "vasp";
+  if (/^\s*set\s+(?:terminal|term|output|xlabel|ylabel|xrange|yrange|key|grid|style|palette|pm3d|multiplot)\b/m.test(s)
+    || /^\s*s?plot\s+['"][^'"]+['"]\s+(?:u|using|w|with)\b/m.test(s)) return "gnuplot";
+  if (/^\s*(?:pdbSet|refinebox|create_plot|create_curve|export_curves|set_plot_prop|load_file)\b/m.test(s)
+    || /^\s*proc\s+\w+\s*\{[^}]*\}\s*\{/m.test(s)) return "tcl";
   try { return hljs.highlightAuto(s, hljs.listLanguages()).language || "plaintext"; }
   catch { return "plaintext"; }
 }

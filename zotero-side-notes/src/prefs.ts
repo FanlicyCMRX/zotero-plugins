@@ -64,7 +64,7 @@ export function readBindings(): BindingState {
   try { data = JSON.parse(getPref("bindings")); } catch {}
   const pinned = typeof data?.pinnedNoteStableKey === "string" ? data.pinnedNoteStableKey : null;
   return {
-    pinMode: !!pinned && data?.pinMode === true,
+    pinMode: data?.pinMode !== false,
     pinnedNoteStableKey: pinned,
     perPaperBindings: Object.fromEntries(Object.entries(data?.perPaperBindings ?? {})
       .filter((entry): entry is [string, string] => typeof entry[1] === "string"))

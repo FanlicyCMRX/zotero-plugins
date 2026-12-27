@@ -5,7 +5,7 @@ import { EditorBridge } from "../src/notes/editorBridge";
 import { buildNoteAnchorFromDom, buildNoteLinkHref, createLinkGroupId, findAnchorRangeInDom,
   normalizeNoteText, parseNoteLinkHref, resolveNoteStableKeyFromLink } from "../src/notes/noteLink";
 import { applyNoteLinkToEditor, attachNoteLinkClickInterceptor, captureEditorSelectionSnapshot, suppressNativeNoteLinkPopup,
-  createStagedHighlightController, removeNoteLinkFromEditor, revealAnchorInEditor } from "../src/notes/editorLinkAdapter";
+  collectRangeTextRects, createStagedHighlightController, removeNoteLinkFromEditor, revealAnchorInEditor } from "../src/notes/editorLinkAdapter";
 import { createNoteLinkCoordinator } from "../src/pane/noteLinkCoordinator";
 import type { NoteAnchor, NoteSelectionSnapshot, PaneId } from "../src/types";
 
@@ -96,22 +96,32 @@ function frame(...chunks: string[]) {
   const root: any = { nodeType: 1, contains: () => true };
   const nodes = chunks.map(data => ({
     data, nodeValue: data, nodeType: 3, length: data.length, isConnected: true,
+    rects: [{ left: 2, top: 4, width: 30, height: 10 }],
     parentElement: { closest: (selector: string) => data.startsWith(".") && selector.includes(data) },
   }));
   function range(start = 0, end = nodes[0].length): any {
     return {
       startContainer: nodes[0], endContainer: nodes[0], startOffset: start, endOffset: end,
-      commonAncestorContainer: root, intersectsNode: () => true,
+      commonAncestorContainer: root,
+      intersectsNode(node: typeof nodes[number]) {
+        const index = nodes.indexOf(node);
+        return index >= nodes.indexOf(this.startContainer) && index <= nodes.indexOf(this.endContainer);
+      },
       cloneRange() { return { ...this }; },
       toString() { return this.startContainer.data.slice(this.startOffset, this.endOffset); },
       setStart(node: Text, offset: number) { this.startContainer = node; this.startOffset = offset; },
       setEnd(node: Text, offset: number) { this.endContainer = node; this.endOffset = offset; },
-      getClientRects: () => [{ left: 2, top: 4, width: 30, height: 10 }],
+      getClientRects() { return this.startContainer.rects; },
     };
   }
   const doc: any = {
     body: { appendChild: (el: any) => layers.push(el) },
-    createElement: () => ({ style: {}, appendChild() {}, remove() { layers.splice(layers.indexOf(this), 1); } }),
+    createElement: () => ({
+      style: {}, children: [] as any[],
+      set textContent(value: string) { if (!value) this.children.length = 0; },
+      appendChild(child: any) { this.children.push(child); },
+      remove() { if (layers.includes(this)) layers.splice(layers.indexOf(this), 1); },
+    }),
     querySelector: () => root, createRange: range,
     createTreeWalker() { let i = 0; return { nextNode: () => nodes[i++] ?? null }; },
   };
@@ -173,21 +183,138 @@ test("snapshot and atomic mark transactions skip protected leaves and unlink onl
   assert.equal(f.nodes[0].data, "abcdefgh");
 });
 
-test("flash and staged layers live in body and clear on replacement, abort and scroll", async () => {
+test("leaf text rects skip math and whitespace, merge lines and clip without block boxes", () => {
+  const f = frame("before", "xleft", ".math-src", ".katex-html", "  ", "right", "end!", "after");
+  const range = f.range();
+  range.setStart(f.nodes[1], 1);
+  range.setEnd(f.nodes[6], 3);
+  range.getClientRects = () => [{ left: 0, top: 0, width: 800, height: 600 }];
+  f.nodes[1].rects = [{ left: 0, top: 18, width: 20, height: 12 }];
+  f.nodes[5].rects = [{ left: 22, top: 21, width: 20, height: 11 }];
+  f.nodes[6].rects = [
+    { left: 45, top: 45, width: 20, height: 10 },
+    { left: 10, top: 0, width: 30, height: 15 },
+    { left: 12, top: 34, width: 0.5, height: 10 },
+    { left: 10, top: 45, width: 15, height: 10 },
+  ];
+  const slices: string[] = [];
+  f.iframeDoc.createRange = () => {
+    const sub = f.range();
+    sub.getClientRects = () => {
+      assert.equal(sub.startContainer, sub.endContainer);
+      slices.push(sub.toString());
+      return sub.startContainer.rects;
+    };
+    return sub;
+  };
+  const clip = { left: 5, top: 20, right: 55, bottom: 50 };
+  assert.deepEqual(collectRangeTextRects(f.iframeDoc, f.root, range, clip), [
+    { left: 5, top: 20, width: 37, height: 12 },
+    { left: 10, top: 45, width: 15, height: 5 },
+    { left: 45, top: 45, width: 10, height: 5 },
+  ]);
+  assert.deepEqual(slices, ["left", "right", "end"]);
+  assert.deepEqual(collectRangeTextRects(f.iframeDoc, f.root, range, { ...clip, top: 60, bottom: 90 }), []);
+  f.iframeDoc.createTreeWalker = () => ({ nextNode: () => null });
+  assert.deepEqual(collectRangeTextRects(f.iframeDoc, f.root, range, clip),
+    [{ left: 5, top: 20, width: 50, height: 30 }]);
+});
+
+test("flash layers repaint on scroll and resize and clear on replacement and abort", async () => {
   const f = frame(anchor.q);
   const controller = new AbortController();
   assert.ok(await revealAnchorInEditor({ ...f, anchor }));
   assert.ok(await revealAnchorInEditor({ ...f, anchor, signal: controller.signal }));
   assert.equal(f.layers.length, 1);
   assert.equal(f.layers[0].className, "zsn-anchor-flash-layer");
+  assert.equal(f.layers[0].children[0].className, "zsn-flash-rect");
+  f.nodes[0].rects[0].top = 10;
+  f.iframeWin.dispatchEvent(new Event("scroll"));
+  assert.match(f.layers[0].children[0].style.cssText, /top:10px/);
+  f.nodes[0].rects[0].left = 17;
+  f.iframeWin.dispatchEvent(new Event("resize"));
+  assert.match(f.layers[0].children[0].style.cssText, /left:17px/);
   controller.abort();
   assert.equal(f.layers.length, 0);
+});
+
+test("staged boxes track scroll and resize, replace the old excerpt and clear on loss or cleanup", () => {
+  const f = frame(anchor.q, "next");
+  f.root.parentElement = { scrollHeight: 200, clientHeight: 80,
+    getBoundingClientRect: () => ({ left: 0, top: 8, right: 100, bottom: 88 }) };
+  Object.assign(f.iframeWin, { innerWidth: 60, innerHeight: 70, getComputedStyle: () => ({ overflowY: "auto" }) });
   const scope = new CleanupManager();
-  createStagedHighlightController(f.iframeWin, f.iframeDoc, scope)({ anchor } as NoteSelectionSnapshot);
-  assert.equal(f.layers.length, 1);
+  const stage = createStagedHighlightController(f.iframeWin, f.iframeDoc, scope);
+  const snapshot = { anchor } as NoteSelectionSnapshot;
+  function check(coords: string) {
+    assert.equal(f.layers.length, 1);
+    const layer = f.layers[0];
+    assert.equal(layer.className, "zsn-staged-highlight");
+    assert.equal(layer.children.length, 1);
+    assert.equal(layer.children[0].className, "zsn-staged-rect");
+    assert.ok(layer.children[0].style.cssText.includes(coords), layer.children[0].style.cssText);
+  }
+  stage(snapshot);
+  check("left:2px;top:8px;width:30px;height:6px");
+  f.nodes[0].rects[0].top = 23;
+  f.iframeWin.dispatchEvent(new Event("scroll"));
+  check("left:2px;top:23px;width:30px;height:10px");
+  f.nodes[0].rects[0] = { left: 40, top: 63, width: 30, height: 10 };
+  f.iframeWin.dispatchEvent(new Event("resize"));
+  check("left:40px;top:63px;width:20px;height:7px");
+  f.nodes[1].rects[0].left = 15;
+  stage({ anchor: otherAnchor } as NoteSelectionSnapshot);
+  check("left:15px;top:8px;width:30px;height:6px");
+  stage(null);
+  assert.equal(f.layers.length, 0);
+  stage(snapshot);
+  f.nodes[0].data = "";
+  f.iframeWin.dispatchEvent(new Event("resize"));
+  assert.equal(f.layers.length, 0);
+  f.nodes[0].data = anchor.q;
   f.iframeWin.dispatchEvent(new Event("scroll"));
   assert.equal(f.layers.length, 0);
+  stage(snapshot);
+  assert.equal(f.layers.length, 1);
   scope.runAll();
+  assert.equal(f.layers.length, 0);
+});
+
+test("staged observers coalesce reflows and release pending frames on cleanup", () => {
+  const f = frame(anchor.q);
+  const scope = new CleanupManager();
+  const observed: unknown[] = [], callbacks: Array<() => void> = [], frames: Array<() => void> = [];
+  let disconnected = 0, cancelled = 0;
+  class Observer {
+    constructor(callback: () => void) { callbacks.push(callback); }
+    observe(target: unknown, options?: unknown) { observed.push([target, options]); }
+    disconnect() { disconnected++; }
+  }
+  f.iframeDoc.documentElement = {};
+  f.iframeWin.MutationObserver = Observer;
+  f.iframeWin.requestAnimationFrame = (fn: () => void) => frames.push(fn);
+  f.iframeWin.cancelAnimationFrame = (id: number) => { cancelled = id; };
+  const stage = createStagedHighlightController(f.iframeWin, f.iframeDoc, scope, { ResizeObserver: Observer } as any);
+  assert.deepEqual(observed, [[f.root, undefined], [f.iframeDoc.documentElement, undefined],
+    [f.root, { childList: true, characterData: true, subtree: true }]]);
+  stage({ anchor } as NoteSelectionSnapshot);
+  f.nodes[0].rects[0].top = 32;
+  callbacks[0]();
+  f.iframeWin.dispatchEvent(new Event("scroll"));
+  assert.equal(frames.length, 1);
+  frames[0]();
+  assert.match(f.layers[0].children[0].style.cssText, /top:32px/);
+  f.nodes[0].data = "";
+  callbacks[1]();
+  frames[1]();
+  assert.equal(f.layers.length, 0);
+  f.nodes[0].data = anchor.q;
+  stage({ anchor } as NoteSelectionSnapshot);
+  callbacks[0]();
+  scope.runAll();
+  assert.equal(cancelled, 3);
+  assert.equal(disconnected, 2);
+  assert.equal(f.layers.length, 0);
 });
 
 test("capture clicks translate coordinates, support Ctrl/Cmd and suppress drags", () => {
@@ -248,7 +375,7 @@ function setup() {
     c.updateSelection(pane, {
       pane, noteKey: keys[pane], generation: generation(pane), anchor, ...overrides,
     } as NoteSelectionSnapshot);
-  return { keys, calls, urls, writes, config, c, select };
+  return { keys, calls, urls, writes, config, c, select, bridges };
 }
 
 test("blur retains staged selection and both directions share an ID", async () => {
@@ -263,6 +390,61 @@ test("blur retains staged selection and both directions share an ID", async () =
   assert.deepEqual([ab.itemKey, ba.itemKey], ["B", "A"]);
   assert.ok(ab.anchor.id && ab.anchor.id === ba.anchor.id);
   assert.equal(c.hasDualSelection(), false);
+});
+
+test("unlink removes a matching open partner by group ID and saves same-note links once", async () => {
+  const { c, select, calls, urls, bridges } = setup();
+  select("A"); select("B");
+  assert.ok(await c.connect("both"));
+  const [ab, ba] = urls.map(url => parseNoteLinkHref(url)!);
+  const el = {} as Element;
+  const args: unknown[][] = [];
+  bridges.A.unlinkNoteLink = async (...params: unknown[]) => {
+    args.push(params);
+    return { ok: true };
+  };
+  bridges.B.unlinkNoteLink = async (url: string, ...rest: unknown[]) => {
+    args.push([url, ...rest]);
+    return { ok: !!ba.anchor.id && parseNoteLinkHref(url)?.anchor.id === ba.anchor.id };
+  };
+  assert.ok(await c.unlinkFromLink("A", ab, el));
+  assert.deepEqual(args, [[ab.href, el], [ab.href]]);
+  assert.equal(calls.at(-1), "已断开双向笔记链接");
+
+  const same = sameNoteSetup();
+  assert.ok(await same.c.connect("both"));
+  same.calls.length = 0;
+  assert.ok(await same.c.unlinkFromLink("A", parseNoteLinkHref(same.urls[0])!));
+  assert.deepEqual(same.calls, ["unlinkA", "saveA", "已断开双向笔记链接"]);
+});
+
+test("unlink respects primary failures and reports single removal if the partner is unavailable", async () => {
+  const { c, calls, urls, config, bridges } = setup();
+  const target = link("B");
+  assert.equal(await c.unlinkFromLink("A", target), false);
+  assert.deepEqual(calls.splice(0), ["unlinkA", "断开链接失败"]);
+  urls.push(target.href);
+  config.dual = false;
+  assert.ok(await c.unlinkFromLink("A", target));
+  assert.deepEqual(calls.splice(0), ["unlinkA", "已断开笔记链接"]);
+  config.dual = true;
+  bridges.B.unlinkNoteLink = async () => { throw Error("closed"); };
+  assert.ok(await c.unlinkFromLink("A", target));
+  assert.deepEqual(calls, ["unlinkA", "已断开笔记链接"]);
+});
+
+test("unusable selection errors clear only the failed writer's staged selection", async () => {
+  for (const message of ["选段已变化，请重新选择", "当前选区无可链接的普通文字"]) {
+    const { c, select, bridges } = setup();
+    select("B"); select("A");
+    const highlights: unknown[] = [];
+    bridges.B.setStagedHighlight = (snapshot: unknown) => highlights.push(snapshot);
+    bridges.B.applyNoteLink = async () => ({ ok: false, message });
+    assert.equal(await c.connect("BtoA"), false);
+    assert.equal(c.getSnapshot("B"), null);
+    assert.ok(c.getSnapshot("A"));
+    assert.deepEqual(highlights, [null]);
+  }
 });
 
 test("stale selections are rejected and partial cross-note links roll back", async () => {

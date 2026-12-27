@@ -17,28 +17,97 @@ function decode(html: string) {
     .replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&#13;/g, "\r").replace(/&amp;/g, "&");
 }
 
-for (const [id, code] of Object.entries({
-  python: "\ndef f(a):\n\t# test\n    return '<script>&'  \n",
-  cpp: "#include <iostream>\nint main() { std::cout << 42; }\n",
-  bash: "#!/bin/bash\necho \"$HOME\"\n",
-  fortran: "program main\n  print *, 'Hi'\nend program\n",
-  latex: "\\documentclass{article}\n\\begin{document} $x$ \\end{document}",
-})) test("studio and native markup preserve " + id, () => {
-  assert.equal(detectCodeLanguage(code), id);
-  const studio = highlightCodeToHtml(code);
+function assertMarkupPreservesSource(id: string, code: string, language = "auto") {
+  const studio = highlightCodeToHtml(code, language);
+  assert.equal(studio.language, id);
   assert.match(studio.html, /<span class="hljs-/);
   assert.equal(decode(studio.html), code);
   const native = highlightCodeToZoteroNoteHtml(code, id);
+  assert.equal(native.language, id);
   assert.match(native.html, /^<pre>[\s\S]*<\/pre>$/);
   assert.match(native.html, /<span style="color: #[0-9a-f]{6}">/);
   assert.doesNotMatch(native.html.replace(/<\/?(?:pre|em)>|<span style="color: #[0-9a-f]{6}">|<\/span>/g, ""), /</);
   assert.equal(decode(native.html), code);
   assert.equal(native.codeHash, hashCodeText(code));
   if (id === "python") assert.match(native.html, /<em><span style="color: #71717a"># test/);
+}
+
+for (const [id, code] of Object.entries({
+  python: "\ndef f(a):\n\t# test\n    return '<script>&'  \n",
+  cpp: "#include <iostream>\nint main() { std::cout << 42; }\n",
+  bash: "#!/bin/bash\necho \"$HOME\"\n",
+  fortran: "program main\n  print *, 'Hi'\nend program\n",
+  latex: "\\documentclass{article}\n\\begin{document} $x$ \\end{document}",
+  sdevice: 'File { Grid = "@tdr@" }\nPhysics (Material="Silicon") { Mobility(DopingDep) }\nSolve { Coupled { Poisson Electron Hole } }\n',
+  sde: '(define width 0.5)\n(sdegeo:create-rectangle (position 0 0 0) (position width 1 0) "Silicon" "R.Si")\n',
+  tcl: 'set data [load_file "iv.plt"]\ncreate_plot -1d -name IV\ncreate_curve -plot IV -dataset $data -axisX "gate OuterVoltage" -axisY "drain TotalCurrent"\n',
+  qe: "\n&CONTROL\n  calculation = 'scf',\n/\n&SYSTEM\n  ibrav = 2, nat = 2, ntyp = 1, ecutwfc = 40,\n/\nK_POINTS automatic\n  6 6 6 0 0 0\n",
+  vasp: "SYSTEM = Si\r\nENCUT = 520\r\nEDIFF = 1E-6\r\nLWAVE = .FALSE.\r\n",
+  gnuplot: 'set xlabel "V < 1 & I > 0"\nplot "iv.dat" using 1:2 with lines title "I(V)"\n',
+})) test("auto-detection and lossless studio and native markup for " + id, () => {
+  assert.equal(detectCodeLanguage(code), id);
+  assertMarkupPreservesSource(id, code);
+});
+
+for (const [id, code] of Object.entries({
+  awk: 'BEGIN { FS = "," }\nNR > 1 && $2 < 0 { print $1, $2 }\n',
+  makefile: "PW = pw.x\nscf.out: scf.in\n\t$(PW) < $< > $@\n",
+})) test("studio and native markup preserve " + id, () => {
+  assertMarkupPreservesSource(id, code, id);
+});
+
+test("detects standalone scientific commands and Sentaurus Process scripts", () => {
+  assert.equal(detectCodeLanguage('Quasistationary (InitialStep=0.01) { Poisson }'), "sdevice");
+  assert.equal(detectCodeLanguage("ATOMIC_POSITIONS crystal\nSi 0 0 0"), "qe");
+  assert.equal(detectCodeLanguage("splot 'mesh.dat' u 1:2:3 w lines"), "gnuplot");
+  assert.equal(detectCodeLanguage("pdbSet Silicon Grid perp.add.dist 1e-7\nrefinebox clear"), "tcl");
+  assert.equal(detectCodeLanguage('proc report {v} { puts "V = $v" }'), "tcl");
+});
+
+test("scientific terms in other languages do not override their syntax", () => {
+  for (const [id, code] of Object.entries({
+    python: "import numpy as np\nENCUT = 520",
+    bash: "#!/bin/bash\npw.x <<EOF\n&CONTROL\n/\nEOF",
+    c: "#include <stdio.h>\nint CurrentPlot = 0;",
+    cpp: "#include <iostream>\nstd::cout << \"DriftDiffusion\";",
+    fortran: "program main\n  ENCUT = 520\nend program",
+    latex: "\\begin{verbatim}\nset grid\n\\end{verbatim}",
+    sql: "SELECT CurrentPlot FROM results",
+    json: '{"model":"HighFieldSaturation"}',
+    xml: "<model>EffectiveIntrinsicDensity</model>",
+    typescript: "interface CurrentPlot { value: number }",
+    javascript: "const model = 'DriftDiffusion';",
+  })) assert.equal(detectCodeLanguage(code), id);
+});
+
+test("scientific language names, ordering and aliases", () => {
+  const languages = listAvailableLanguages();
+  assert.equal(languages.at(-1)?.id, "plaintext");
+  assert.equal(languages.find(l => l.id === "tcl")?.name, "Tcl (Sentaurus Process/Visual)");
+  for (const [alias, id] of Object.entries({
+    tcad: "sdevice", sentaurus: "sdevice", scm: "sde", pwscf: "qe",
+    sprocess: "tcl", svisual: "tcl", inspect: "tcl", tk: "tcl",
+    incar: "vasp", gp: "gnuplot", gawk: "awk", mk: "makefile", mak: "makefile",
+  })) assert.equal(highlightCodeToHtml("", alias).language, id, alias);
+});
+
+test("scientific completions preserve sigils and namespaces", () => {
+  for (const [id, prefix, label] of [
+    ["sdevice", "Quasi", "Quasistationary"],
+    ["sde", "sdegeo:cr", "sdegeo:create-rectangle"],
+    ["tcl", "create_p", "create_plot"],
+    ["qe", "&CON", "&CONTROL"],
+    ["vasp", "ENC", "ENCUT"],
+    ["gnuplot", "xlab", "xlabel"],
+  ]) {
+    const result = getCodeCompletions(prefix, prefix.length, id);
+    assert.equal(result.prefix, prefix);
+    assert.equal(result.items[0]?.label, label, id);
+  }
 });
 
 test("aliases, normalized hash, and safe fallback", () => {
-  assert.equal(listAvailableLanguages().length, 21);
+  assert.equal(listAvailableLanguages().length, 29);
   assert.equal(hashCodeText(" \na\r\nb "), hashCodeText("a\nb"));
   assert.equal(hashCodeText("hello"), "4f9f2cab");
   assert.equal(highlightCodeToHtml("print(1)", "py").language, "python");
@@ -58,21 +127,23 @@ test("declarative and TextMate registration, completions and removal", () => {
     },
   }));
   assert.ok(sample.ok && tm.ok);
+  assert.equal(sample.grammar.id, "lammps");
   assert.equal(tm.grammar.id, "my-dsl");
   try {
     registerCustomGrammars([sample.grammar, tm.grammar]);
-    assert.equal(listAvailableLanguages().length, 23);
-    const qe = highlightCodeToHtml("system ecutwfc = 42 ! hi", "qe");
-    assert.match(qe.html, /hljs-keyword/);
-    assert.match(qe.html, /hljs-built_in/);
-    assert.match(qe.html, /hljs-comment/);
-    assert.equal(getCodeCompletions("conv", 4, "qe").items[0].label, "conv_thr");
+    assert.equal(listAvailableLanguages().length, 31);
+    const lammps = highlightCodeToHtml("units read_data # hi", "lammps");
+    assert.match(lammps.html, /hljs-keyword/);
+    assert.match(lammps.html, /hljs-built_in/);
+    assert.match(lammps.html, /hljs-comment/);
+    assert.match(highlightCodeToHtml("run ${steps}", "lmp").html, /hljs-variable/);
+    assert.equal(getCodeCompletions("thermo_s", 8, "lammps").items[0].label, "thermo_style");
     const dsl = highlightCodeToHtml("start /* hello */", "dsl");
     assert.match(dsl.html, /hljs-keyword/);
     assert.match(dsl.html, /hljs-comment/);
     assert.equal(getCodeCompletions("sto", 3, "dsl").items[0].label, "stop");
     registerCustomGrammars([{ ...sample.grammar, keywords: ["updated"] }]);
-    assert.match(highlightCodeToHtml("updated", "qe").html, /hljs-keyword/);
+    assert.match(highlightCodeToHtml("updated", "lammps").html, /hljs-keyword/);
     assert.equal(highlightCodeToHtml("start", "dsl").language, "plaintext");
   } finally { registerCustomGrammars([]); }
 });

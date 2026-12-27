@@ -249,23 +249,99 @@ export async function removeNoteLinkFromEditor({ inst, iframeWin, href, linkEl }
   } catch { return fail("断开笔记链接失败"); }
 }
 
+type ClipRect = { left: number; top: number; right: number; bottom: number };
+type TextRect = { left: number; top: number; width: number; height: number };
+
+export function collectRangeTextRects(
+  doc: Document, root: Element, range: Range, clipRect?: ClipRect | null
+): TextRect[] {
+  // Gecko can include whole block boxes in the rects of a multi-node range.
+  const raw: DOMRect[] = [];
+  const walker = doc.createTreeWalker?.(root, 4);
+  for (let node = walker?.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    if (node !== range.startContainer && node !== range.endContainer) {
+      try { if (range.intersectsNode?.(node) === false) continue; }
+      catch { continue; }
+    }
+    if (node.parentElement?.closest?.(".math-src, .katex-html, style, script, .ProseMirror-separator")) continue;
+    const lo = range.startContainer === node ? Math.max(0, Math.min(node.length, range.startOffset)) : 0;
+    const hi = range.endContainer === node ? Math.max(0, Math.min(node.length, range.endOffset)) : node.length;
+    if (hi <= lo || !node.data.slice(lo, hi).trim()) continue;
+    const sub = doc.createRange();
+    sub.setStart(node, lo);
+    sub.setEnd(node, hi);
+    raw.push(...Array.from(sub.getClientRects?.() ?? []));
+  }
+  if (!raw.length) raw.push(...Array.from(range.getClientRects?.() ?? []));
+
+  const rects: TextRect[] = [];
+  for (const r of raw) {
+    if (!r || r.width < 1 || r.height < 1) continue;
+    let { left, top } = r;
+    let right = r.right ?? left + r.width, bottom = r.bottom ?? top + r.height;
+    if (clipRect) {
+      left = Math.max(left, clipRect.left);
+      top = Math.max(top, clipRect.top);
+      right = Math.min(right, clipRect.right);
+      bottom = Math.min(bottom, clipRect.bottom);
+      if (right <= left || bottom <= top) continue;
+    }
+    rects.push({ left, top, width: right - left, height: bottom - top });
+  }
+  rects.sort((a, b) => a.top - b.top || a.left - b.left);
+  const merged: TextRect[] = [];
+  for (const b of rects) {
+    const a = merged.at(-1);
+    if (a && Math.abs(a.top - b.top) <= 3 && Math.abs(a.height - b.height) <= 4 &&
+        b.left <= a.left + a.width + 2.5) {
+      const right = Math.max(a.left + a.width, b.left + b.width);
+      const bottom = Math.max(a.top + a.height, b.top + b.height);
+      a.left = Math.min(a.left, b.left);
+      a.top = Math.min(a.top, b.top);
+      a.width = right - a.left;
+      a.height = bottom - a.top;
+    } else merged.push(b);
+  }
+  return merged;
+}
+
+function scrollContainer(win: Window, el: Element | null) {
+  for (; el; el = el.parentElement) {
+    if (el.scrollHeight > el.clientHeight && /auto|scroll/.test(win.getComputedStyle?.(el)?.overflowY))
+      return el;
+  }
+  return null;
+}
+
+function getEditorClipRect(iframeWin: Window, iframeDoc: Document, root: Element): ClipRect | null {
+  const container = scrollContainer(iframeWin, root) ?? iframeDoc.scrollingElement;
+  const bounds = container?.getBoundingClientRect?.();
+  const { innerWidth, innerHeight } = iframeWin;
+  if (bounds && bounds.right > bounds.left && bounds.bottom > bounds.top) {
+    return {
+      left: Math.max(0, bounds.left), top: Math.max(0, bounds.top),
+      right: innerWidth > 0 ? Math.min(innerWidth, bounds.right) : bounds.right,
+      bottom: innerHeight > 0 ? Math.min(innerHeight, bounds.bottom) : bounds.bottom,
+    };
+  }
+  return innerWidth > 0 && innerHeight > 0
+    ? { left: 0, top: 0, right: innerWidth, bottom: innerHeight } : null;
+}
+
 const flashes = new WeakMap<Document, () => void>();
-function overlay(doc: Document, range: Range, staged: boolean) {
+function overlay(doc: Document, range: Range, staged: boolean, root?: Element, iframeWin?: Window) {
   const layer = doc.createElement("div");
   layer.className = staged ? "zsn-staged-highlight" : "zsn-anchor-flash-layer";
   layer.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:9999;transition:opacity 900ms ease";
-  function paint() {
+  function paint(liveRange = range) {
     layer.textContent = "";
-    for (const r of Array.from(range.getClientRects())) {
-      if (!r.width || !r.height) continue;
+    const clipRect = root && iframeWin ? getEditorClipRect(iframeWin, doc, root) : null;
+    const rects = root ? collectRangeTextRects(doc, root, liveRange, clipRect)
+      : Array.from(liveRange.getClientRects?.() ?? []);
+    for (const r of rects) {
       const box = doc.createElement("div");
-      box.style.cssText = "position:absolute;border-radius:3px;" + (staged
-        ? "background:rgba(39,39,42,0.11);outline:1px dashed rgba(39,39,42,0.48)"
-        : "background:rgba(234,179,8,0.28)");
-      box.style.left = r.left + "px";
-      box.style.top = r.top + "px";
-      box.style.width = r.width + "px";
-      box.style.height = r.height + "px";
+      box.className = staged ? "zsn-staged-rect" : "zsn-flash-rect";
+      box.style.cssText = `position:absolute;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;pointer-events:none;`;
       layer.appendChild(box);
     }
   }
@@ -281,31 +357,30 @@ export async function revealAnchorInEditor({ iframeWin, iframeDoc: doc, anchor, 
   flashes.get(doc)?.();
   const scope = new CleanupManager();
   try {
-    let range: Range | null = null;
+    let range: Range | null = null, root: Element | null = null;
     for (let attempt = 0; attempt < 6; attempt++) {
       if (signal?.aborted) return false;
-      const root = doc.querySelector(".ProseMirror");
+      root = doc.querySelector(".ProseMirror");
       range = root ? findAnchorRangeInDom(doc, root, anchor) : null;
       if (range) break;
       if (attempt < 5) await new Promise(resolve => env.setTimeout(resolve, 45));
     }
-    if (!range || signal?.aborted) return false;
-    let container = range.startContainer.parentElement;
-    while (container && !(container.scrollHeight > container.clientHeight &&
-      /auto|scroll/.test(iframeWin.getComputedStyle(container).overflowY))) container = container.parentElement;
+    if (!range || !root || signal?.aborted) return false;
+    const container = scrollContainer(iframeWin, range.startContainer.parentElement);
     const scroller = container ?? doc.scrollingElement;
     if (scroller?.scrollBy && range.getBoundingClientRect) {
       const r = range.getBoundingClientRect();
-      const top = r.top + r.height / 2 - (container?.getBoundingClientRect().top ?? 0) - scroller.clientHeight / 2;
+      const top = r.top + r.height / 2 - (container?.getBoundingClientRect?.().top ?? 0) - scroller.clientHeight / 2;
       scroller.scrollBy(cloneForPm({ top, behavior: "smooth" } as ScrollToOptions, iframeWin));
     } else range.startContainer.parentElement?.scrollIntoView?.(true);
-    const { layer, paint } = overlay(doc, range, false);
+    const { layer, paint } = overlay(doc, range, false, root, iframeWin);
     scope.addDom(layer);
     const clear = () => scope.runAll();
     flashes.set(doc, clear);
     scope.add(() => flashes.delete(doc));
     if (signal) scope.addListener(signal, "abort", clear);
-    scope.addListener(iframeWin, "scroll", paint, true);
+    scope.addListener(iframeWin, "scroll", () => paint(range), true);
+    scope.addListener(iframeWin, "resize", () => paint(range));
     const fade = env.setTimeout(() => { layer.style.opacity = "0"; }, 900);
     const end = env.setTimeout(clear, 1800);
     scope.add(() => { env.clearTimeout(fade); env.clearTimeout(end); });
@@ -313,18 +388,72 @@ export async function revealAnchorInEditor({ iframeWin, iframeDoc: doc, anchor, 
   } catch { scope.runAll(); return false; }
 }
 
-export function createStagedHighlightController(iframeWin: Window, iframeDoc: Document, scope: CleanupManager) {
+export function createStagedHighlightController(
+  iframeWin: Window, iframeDoc: Document, scope: CleanupManager, hostWin?: Window | null
+) {
+  let activeSnapshot: NoteSelectionSnapshot | null = null;
   let layer: HTMLElement | undefined;
-  const clear = () => { layer?.remove(); layer = undefined; };
-  scope.addListener(iframeWin, "scroll", clear, true);
+  let paint: ((range: Range) => void) | undefined;
+  let rafId: number | null = null;
+
+  function cancelRaf() {
+    if (rafId !== null) iframeWin.cancelAnimationFrame?.(rafId);
+    rafId = null;
+  }
+  function removeLayer() {
+    layer?.remove();
+    layer = paint = undefined;
+  }
+  function clear() {
+    activeSnapshot = null;
+    cancelRaf();
+    removeLayer();
+  }
+  function repaint() {
+    if (!activeSnapshot) return removeLayer();
+    try {
+      const range = locate(iframeDoc, activeSnapshot);
+      const root = iframeDoc.querySelector(".ProseMirror");
+      if (!range || !root) return clear();
+      if (layer && paint) paint(range);
+      else ({ layer, paint } = overlay(iframeDoc, range, true, root, iframeWin));
+    } catch { clear(); }
+  }
+  function scheduleRepaint() {
+    if (!activeSnapshot || rafId !== null) return;
+    if (typeof iframeWin.requestAnimationFrame !== "function") return repaint();
+    rafId = iframeWin.requestAnimationFrame(() => {
+      rafId = null;
+      repaint();
+    });
+  }
+
+  scope.addListener(iframeWin, "resize", scheduleRepaint);
+  scope.addListener(iframeWin, "scroll", scheduleRepaint, true);
+  const root = iframeDoc.querySelector?.(".ProseMirror");
+  try {
+    const Observer = (hostWin as any)?.ResizeObserver || (iframeWin as any).ResizeObserver || env.ResizeObserver;
+    if (Observer) {
+      const observer = new Observer(scheduleRepaint);
+      scope.addObserver(observer);
+      if (root) observer.observe(root);
+      if (iframeDoc.documentElement) observer.observe(iframeDoc.documentElement);
+    }
+  } catch { /* Gecko can deny cross-compartment observation. */ }
+  try {
+    const Observer = (hostWin as any)?.MutationObserver || (iframeWin as any).MutationObserver || env.MutationObserver;
+    if (Observer && root) {
+      // Both overlay layers live outside the editor, so painting cannot trigger this observer.
+      const observer = new Observer(scheduleRepaint);
+      scope.addObserver(observer);
+      observer.observe(root, { childList: true, characterData: true, subtree: true });
+    }
+  } catch { /* Gecko can deny cross-compartment observation. */ }
   scope.add(clear);
   scope.add(() => flashes.get(iframeDoc)?.());
   return (snapshot: NoteSelectionSnapshot | null) => {
-    clear();
-    if (!snapshot) return;
-    try {
-      const range = locate(iframeDoc, snapshot);
-      if (range) layer = overlay(iframeDoc, range, true).layer;
-    } catch { /* Detached frame. */ }
+    activeSnapshot = snapshot;
+    if (!snapshot) clear();
+    else repaint();
   };
 }

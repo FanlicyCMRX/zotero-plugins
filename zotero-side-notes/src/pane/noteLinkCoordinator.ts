@@ -106,7 +106,11 @@ export function createNoteLinkCoordinator(host: NoteLinkCoordinatorHost): NoteLi
         };
       const firstHref = first === a ? ab : ba;
       const result = await writerBridge.applyNoteLink(adapt(first), firstHref);
-      if (!result.ok) return warn(result.message || "建立笔记链接失败");
+      if (!result.ok) {
+        if (staged[first.pane] === first && /选段已变化|无可链接/.test(result.message || ""))
+          invalidatePane(first.pane);
+        return warn(result.message || "建立笔记链接失败");
+      }
       if (direction === "both") {
         let linked = false;
         try {
@@ -165,12 +169,29 @@ export function createNoteLinkCoordinator(host: NoteLinkCoordinatorHost): NoteLi
     } catch { return signal.aborted ? false : warn("无法打开目标笔记"); }
   }
 
-  async function unlinkFromLink(source: PaneId, parsed: ParsedNoteLink, linkEl?: Element) {
+  async function unlinkFromLink(sourcePane: PaneId, parsed: ParsedNoteLink, linkEl?: Element) {
     if (destroyed) return false;
     try {
-      const result = await host.getBridge(source).unlinkNoteLink(parsed.href, linkEl);
-      if (!result.ok) return warn(result.message || "断开链接失败");
-      if (!destroyed) host.showToast("已断开笔记链接", "success");
+      const primaryRes = await host.getBridge(sourcePane).unlinkNoteLink(parsed.href, linkEl);
+      if (!primaryRes.ok) return warn(primaryRes.message || "断开链接失败");
+      let bothRemoved = false;
+      if (parsed.anchor.id && !destroyed) {
+        const targetKey = await resolveNoteStableKeyFromLink(parsed);
+        if (destroyed) return true;
+        const sourceKey = host.getPaneNoteKey(sourcePane);
+        const otherPane = opposite(sourcePane);
+        if (targetKey && targetKey === sourceKey) {
+          // The writer already removed all marks sharing the group ID in one transaction.
+          host.getBridge(sourcePane).saveSync();
+          bothRemoved = true;
+        } else if (targetKey && host.getSplitMode() === "dual" && host.getPaneNoteKey(otherPane) === targetKey) {
+          try {
+            const partnerRes = await host.getBridge(otherPane).unlinkNoteLink(parsed.href);
+            bothRemoved = partnerRes.ok;
+          } catch { /* The primary unlink succeeded even if the partner editor closed. */ }
+        }
+      }
+      if (!destroyed) host.showToast(bothRemoved ? "已断开双向笔记链接" : "已断开笔记链接", "success");
       return true;
     } catch { return warn("断开链接失败"); }
   }

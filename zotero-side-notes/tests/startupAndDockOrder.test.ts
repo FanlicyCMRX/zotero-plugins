@@ -124,6 +124,42 @@ test("protected Ethereal Style vertical rail is never detached/moved; pane moves
   assert.equal(d.pane.moves, 1);
 });
 
+test("pane move notifications follow splitter placement and allow immediate repair", () => {
+  const d = dock();
+  const win = {
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+  };
+  let moves = 0;
+  const guard = attachDockOrderGuard(win, ...d.args, () => {
+    moves++;
+    assert.equal(d.pane.nextSibling, d.splitter);
+    assert.equal(d.splitter.nextSibling, d.anchor);
+    d.anchor.after(d.splitter);
+    assert.equal(guard.repair(), 1);
+  });
+  d.anchor.before(new d.Sibling("ordinary"));
+  guard.repair();
+  d.anchor.after(d.splitter);
+  guard.repair();
+  assert.equal(moves, 0);
+
+  d.anchor.before(Object.assign(new d.Sibling("style-rail"), { nodeType: 1, id: "tab-bar-container" }));
+  guard.repair();
+  assert.equal(moves, 1);
+  guard.destroy();
+
+  d.pane.parentElement = null;
+  Object.assign(d.pane, { querySelector: () => null });
+  d.anchor.after(d.splitter);
+  assert.equal(repairDockOrder(...d.args, () => {
+    assert.equal(d.pane.nextSibling, d.splitter);
+    assert.equal(d.splitter.nextSibling, d.anchor);
+    moves++;
+  }), 1);
+  assert.equal(moves, 2);
+});
+
 test("empty pane without live editor moves itself rather than detaching late siblings", () => {
   const d = dock();
   (d.pane as any).querySelector = () => null;

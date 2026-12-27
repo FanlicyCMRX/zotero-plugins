@@ -12,6 +12,8 @@ import { buildMathNoteHtml } from "../ui/mathCatalog";
 import { attachMathNodeInteraction, canChangeMathDisplayMode, readMathLatex, replaceMathNodeInDom } from "./mathNodeInteraction";
 import { SVG_NS } from "../utils";
 import { attachImageNodeInteraction, replaceNoteImage, type ImageTarget } from "./imageNodeInteraction";
+import { attachImageLayoutController } from "./imageLayout";
+import { IMAGE_LAYOUT_CSS } from "./imageLayoutStyles";
 import type { NoteAnchor, NoteSelectionSnapshot, PaneId, SelectionViewportRect, StableItemKey } from "../types";
 import { applyNoteLinkToEditor, attachNoteLinkClickInterceptor, captureEditorSelectionSnapshot,
   createStagedHighlightController, removeNoteLinkFromEditor, revealAnchorInEditor } from "./editorLinkAdapter";
@@ -176,6 +178,9 @@ export class EditorBridge implements EditorBridgeHandle {
   private syncToolbarMathBtn?: () => void;
   private editorGeneration = 0;
   private mountGeneration = 0;
+  private lastMountOptions?: EditorMountOptions;
+  private recoveryAttempt = 0;
+  private isRecovering = false;
   private onClickNoteLink?: EditorMountOptions["onClickNoteLink"];
   private onFocusPane?: EditorMountOptions["onFocusPane"];
   private stagedHighlight?: ReturnType<typeof createStagedHighlightController>;
@@ -183,6 +188,7 @@ export class EditorBridge implements EditorBridgeHandle {
   private waiters = new Set<(ready: boolean) => void>();
 
   getGeneration() { return this.mountGeneration; }
+  hasFocus() { return Boolean(this.enhancedIframeDoc?.hasFocus?.()); }
 
   private completeReady(inst: any) {
     this.readyInstance = inst;
@@ -298,31 +304,46 @@ export class EditorBridge implements EditorBridgeHandle {
     if (inst && !inst._destroyed) inst._tabID = tabID;
   }
 
-  async mountNote({
-    doc,
-    hostEl,
-    noteItem,
-    tabID,
-    readOnly,
-    onNoteSelectionChange,
-    onOpenMathPalette,
-    onEditMathFormula,
-    onOpenCodePalette,
-    onEditCodeBlock,
-    onEditImage,
-    onClickNoteLink,
-    onFocusPane,
-  }: EditorMountOptions) {
+  isHealthy(): boolean {
+    const editor = this.editor;
+    if (!editor || !this.item || editor._destroyed || editor.isConnected === false) return false;
+    const frame = editor._iframe;
+    if (!frame) return true;
+    if (frame.isConnected === false || !frame.contentWindow) return false;
+    const inst = editor.getCurrentInstance?.();
+    if (!inst) return true;
+    if (inst._destroyed || (inst._iframeWindow && inst._iframeWindow !== frame.contentWindow)) return false;
+    if (this.readyInstance === inst) {
+      const doc = inst._iframeWindow?.document;
+      if (typeof doc?.querySelector === "function" && !doc.querySelector(".ProseMirror")) return false;
+    }
+    return true;
+  }
+
+  private canReuseEditor(existing: any, hostEl: HTMLElement): boolean {
+    if (!existing || existing.parentElement !== hostEl || existing._destroyed || existing.isConnected === false) return false;
+    const frame = existing._iframe;
+    if (!frame) return true;
+    if (frame.isConnected === false || !frame.contentWindow) return false;
+    const inst = existing.getCurrentInstance?.();
+    return !inst || !(inst._destroyed || (inst._iframeWindow && inst._iframeWindow !== frame.contentWindow));
+  }
+
+  async mountNote(options: EditorMountOptions) {
+    const {
+      doc, hostEl, noteItem, tabID, readOnly, forceRemount, onNoteSelectionChange,
+      onOpenMathPalette, onEditMathFormula, onOpenCodePalette, onEditCodeBlock,
+      onEditImage, onClickNoteLink, onFocusPane,
+    } = options;
+    const savedOptions = { ...options, forceRemount: undefined };
+    this.lastMountOptions = savedOptions;
+    if (!this.isRecovering) this.recoveryAttempt = 0;
     const nextReadOnly = !!readOnly || !noteItem.isEditable();
     const existing = this.editor;
     // Reuse the live <note-editor> in place so Zotero swaps the ProseMirror doc
     // inside the already-loaded iframe without reloading editor.html (zero flicker).
     const sameNote = Boolean(this.item?.id && this.item.id === noteItem.id);
-    const canReuse = Boolean(
-      existing &&
-      existing.parentElement === hostEl &&
-      !existing._destroyed
-    );
+    const canReuse = !forceRemount && this.canReuseEditor(existing, hostEl);
 
     if (canReuse) {
       this.onClickNoteLink = onClickNoteLink;
@@ -362,7 +383,23 @@ export class EditorBridge implements EditorBridgeHandle {
       }
     }
 
+    const attempt = this.recoveryAttempt;
     this.unmount();
+    this.lastMountOptions = savedOptions;
+    this.recoveryAttempt = attempt;
+    const registry = doc.defaultView?.customElements;
+    if (registry?.whenDefined && !registry.get?.("note-editor")) {
+      let timer: any;
+      try {
+        await Promise.race([
+          registry.whenDefined("note-editor"),
+          new Promise(resolve => { timer = env.setTimeout(resolve, 2000); }),
+        ]);
+      } finally {
+        env.clearTimeout(timer);
+      }
+      if (this.lastMountOptions !== savedOptions) return;
+    }
     this.onClickNoteLink = onClickNoteLink;
     this.onFocusPane = onFocusPane;
     this.onEditImage = onEditImage;
@@ -388,6 +425,23 @@ export class EditorBridge implements EditorBridgeHandle {
     }
   }
 
+  private tryAutoRecoverBlankEditor(generation: number, editor: any) {
+    if (editor !== this.editor || generation !== this.mountGeneration || !editor._iframe ||
+        this.recoveryAttempt >= 1 || !this.lastMountOptions) return;
+    const { hostEl } = this.lastMountOptions;
+    if (hostEl.isConnected === false) return;
+    if (typeof hostEl.closest === "function" && hostEl.closest('[hidden="true"], [collapsed="true"]')) return;
+    if (typeof hostEl.getBoundingClientRect === "function") {
+      const rect = hostEl.getBoundingClientRect();
+      if (rect && (rect.width === 0 || rect.height === 0)) return;
+    }
+    this.recoveryAttempt++;
+    this.isRecovering = true;
+    void this.mountNote({ ...this.lastMountOptions, forceRemount: true })
+      .catch(error => env.Zotero?.logError?.(error))
+      .finally(() => { this.isRecovering = false; });
+  }
+
   private async enhanceEditorIframe(
     editor: any,
     onSelectionChange?: EditorMountOptions["onNoteSelectionChange"],
@@ -399,7 +453,7 @@ export class EditorBridge implements EditorBridgeHandle {
     try {
       if (!editor.getCurrentInstance) return;
       let inst: any;
-      for (let i = 0; i < 40 && editor === this.editor && generation === this.mountGeneration; i++) {
+      for (let i = 0; i < 120 && editor === this.editor && generation === this.mountGeneration; i++) {
         const candidate = editor.getCurrentInstance?.();
         const switched =
           Boolean(candidate) &&
@@ -414,12 +468,30 @@ export class EditorBridge implements EditorBridgeHandle {
         }
         await new Promise((resolve) => env.setTimeout(resolve, 50));
       }
-      if (!inst || editor !== this.editor) return;
-      if (inst._initPromise) await inst._initPromise;
-      if (generation !== this.mountGeneration || editor !== this.editor || inst._destroyed || editor.getCurrentInstance() !== inst) return;
+      if (!inst) return this.tryAutoRecoverBlankEditor(generation, editor);
+      if (editor !== this.editor || generation !== this.mountGeneration) return;
+      try {
+        if (inst._initPromise) await inst._initPromise;
+      } catch {
+        return this.tryAutoRecoverBlankEditor(generation, editor);
+      }
+      if (generation !== this.mountGeneration || editor !== this.editor || editor.getCurrentInstance() !== inst) return;
+      if (editor._iframe && editor._iframe.contentWindow !== inst._iframeWindow)
+        return this.tryAutoRecoverBlankEditor(generation, editor);
+      if (inst._destroyed) return;
       const iframeWin: Window | undefined = inst._iframeWindow;
       const iframeDoc: Document | undefined = iframeWin?.document;
       if (!iframeWin || !iframeDoc) return;
+      if (editor._iframe && typeof iframeDoc.querySelector === "function" && iframeDoc.readyState === "complete") {
+        for (let i = 0; !iframeDoc.querySelector(".ProseMirror"); i++) {
+          if (i === 8) return this.tryAutoRecoverBlankEditor(generation, editor);
+          await new Promise(resolve => env.setTimeout(resolve, 50));
+          if (generation !== this.mountGeneration || editor !== this.editor || editor.getCurrentInstance() !== inst) return;
+          if (editor._iframe?.contentWindow !== iframeWin || iframeWin.document !== iframeDoc)
+            return this.tryAutoRecoverBlankEditor(generation, editor);
+          if (inst._destroyed) return;
+        }
+      }
       // A WindowProxy may survive a document replacement.
       if (
         this.iframeCleanup &&
@@ -482,6 +554,18 @@ export class EditorBridge implements EditorBridgeHandle {
           color: inherit !important;
           background-color: rgba(63, 63, 70, 0.08) !important;
         }
+        .zsn-staged-highlight .zsn-staged-rect {
+          background: rgba(39, 39, 42, 0.095);
+          border-bottom: 1.5px solid rgba(39, 39, 42, 0.46);
+          border-radius: 3px;
+          box-sizing: border-box;
+        }
+        .zsn-anchor-flash-layer .zsn-flash-rect {
+          background: rgba(245, 158, 11, 0.24);
+          border-bottom: 1.5px solid rgba(217, 119, 6, 0.56);
+          border-radius: 3px;
+          box-sizing: border-box;
+        }
         @media (prefers-color-scheme: dark) {
           span.underline[data-annotation],
           .ProseMirror a[href*="#zsn-note="],
@@ -492,6 +576,14 @@ export class EditorBridge implements EditorBridgeHandle {
           .ProseMirror a[href*="#zsn-note="]:hover,
           a[href*="#zsn-note="]:hover {
             background-color: rgba(255, 255, 255, 0.10) !important;
+          }
+          .zsn-staged-highlight .zsn-staged-rect {
+            background: rgba(228, 228, 231, 0.16);
+            border-bottom-color: rgba(228, 228, 231, 0.56);
+          }
+          .zsn-anchor-flash-layer .zsn-flash-rect {
+            background: rgba(251, 191, 36, 0.25);
+            border-bottom-color: rgba(251, 191, 36, 0.65);
           }
         }
         .ProseMirror pre:not(.math) {
@@ -555,61 +647,123 @@ export class EditorBridge implements EditorBridgeHandle {
           align-items: center; justify-content: center; cursor: pointer;
         }
         .zsn-editor-math-btn[hidden] { display: none !important; }
-        .toolbar[role="toolbar"] .middle,
-        .toolbar .middle {
-          flex-wrap: nowrap !important;
-          min-width: 0; overflow-x: auto; scrollbar-width: none;
-          justify-content: safe center;
+        .toolbar[role="toolbar"],
+        .toolbar {
+          overflow: visible !important;
         }
-        .toolbar[role="toolbar"] .middle::-webkit-scrollbar,
-        .toolbar .middle::-webkit-scrollbar { display: none; }
-        .toolbar .middle > * { flex-shrink: 0; }
-        .toolbar[role="toolbar"] .start,
-        .toolbar[role="toolbar"] .end,
-        .toolbar .start,
-        .toolbar .end {
+        .toolbar[role="toolbar"] > .middle,
+        .toolbar > .middle {
+          flex: 1 1 auto;
+          flex-wrap: nowrap !important;
+          min-width: 0;
+          overflow: visible !important;
+          justify-content: center;
+        }
+        .toolbar > .middle > * { flex-shrink: 0; }
+        .toolbar > .start,
+        .toolbar > .end {
           flex-shrink: 0;
         }
-        @media (max-width: 400px) {
+        .toolbar > .start > .toolbar-button svg,
+        .toolbar > .middle > .toolbar-button svg,
+        .toolbar > .middle > .dropdown > .toolbar-button svg,
+        .toolbar > .end > .toolbar-button svg,
+        .toolbar > .end > .dropdown > .toolbar-button svg {
+          flex-shrink: 0;
+          transform-origin: center;
+        }
+        @media (max-width: 380px) {
+          .toolbar[role="toolbar"],
+          .toolbar {
+            padding-inline: 3px !important;
+            gap: 2px !important;
+          }
+          .toolbar > .start {
+            width: auto !important;
+            min-width: 0 !important;
+          }
+          .toolbar > .start:empty {
+            width: 0 !important;
+            display: none !important;
+          }
+          .toolbar > .middle {
+            gap: 2px !important;
+          }
+          .toolbar > .middle > :not(:first-child) {
+            margin-inline-start: 0 !important;
+            margin-left: 0 !important;
+            margin-right: 0 !important;
+          }
+          .toolbar > .end {
+            gap: 2px !important;
+          }
+          .toolbar > .start > .toolbar-button,
+          .toolbar > .middle > .toolbar-button,
+          .toolbar > .middle > .dropdown > .toolbar-button,
+          .toolbar > .end > .toolbar-button,
+          .toolbar > .end > .dropdown > .toolbar-button {
+            min-width: 26px !important;
+            width: 26px !important;
+            padding-inline: 0 !important;
+            margin-inline: 0 !important;
+          }
+        }
+        @media (max-width: 315px) {
           .toolbar[role="toolbar"],
           .toolbar {
             padding-inline: 2px !important;
-            gap: 2px !important;
+            gap: 1px !important;
           }
-          .toolbar[role="toolbar"] .middle,
-          .toolbar .middle {
-            gap: 0px !important;
+          .toolbar > .middle {
+            gap: 1px !important;
           }
-          .toolbar[role="toolbar"] .toolbar-button,
-          .toolbar .toolbar-button {
+          .toolbar > .start > .toolbar-button,
+          .toolbar > .middle > .toolbar-button,
+          .toolbar > .middle > .dropdown > .toolbar-button,
+          .toolbar > .end > .toolbar-button,
+          .toolbar > .end > .dropdown > .toolbar-button {
             min-width: 24px !important;
-            width: 26px !important;
-            padding-inline: 2px !important;
-            margin-inline: 0 !important;
-          }
-          .toolbar[role="toolbar"] .toolbar-button svg,
-          .toolbar .toolbar-button svg {
-            width: 18px;
-            height: 18px;
+            width: 24px !important;
           }
         }
-        @media (max-width: 360px) {
-          .toolbar[role="toolbar"] .toolbar-button, .toolbar .toolbar-button { width: 24px !important; }
-        }
-        @media (max-width: 320px) {
-          .toolbar { --zsn-btn: 22px; --zsn-icon: 16px; }
-          .toolbar[role="toolbar"] .toolbar-button, .toolbar .toolbar-button {
-            width: var(--zsn-btn) !important; min-width: 0 !important; padding-inline: 1px !important;
+        @media (max-width: 280px) {
+          .toolbar > .middle {
+            gap: 0 !important;
           }
-          .toolbar[role="toolbar"] .toolbar-button svg, .toolbar .toolbar-button svg {
-            width: var(--zsn-icon); height: var(--zsn-icon);
+          .toolbar > .start > .toolbar-button,
+          .toolbar > .middle > .toolbar-button,
+          .toolbar > .middle > .dropdown > .toolbar-button,
+          .toolbar > .end > .toolbar-button,
+          .toolbar > .end > .dropdown > .toolbar-button {
+            min-width: 22px !important;
+            width: 22px !important;
+          }
+          .toolbar > .start > .toolbar-button svg,
+          .toolbar > .middle > .toolbar-button svg,
+          .toolbar > .middle > .dropdown > .toolbar-button svg,
+          .toolbar > .end > .toolbar-button svg,
+          .toolbar > .end > .dropdown > .toolbar-button svg {
+            transform: scale(0.9);
           }
         }
-        @media (max-width: 260px) {
-          .toolbar { --zsn-btn: 19px; --zsn-icon: 14px; }
-          .toolbar[role="toolbar"] .toolbar-button, .toolbar .toolbar-button { padding-inline: 0 !important; }
+        @media (max-width: 248px) {
+          .toolbar > .start > .toolbar-button,
+          .toolbar > .middle > .toolbar-button,
+          .toolbar > .middle > .dropdown > .toolbar-button,
+          .toolbar > .end > .toolbar-button,
+          .toolbar > .end > .dropdown > .toolbar-button {
+            min-width: 20px !important;
+            width: 20px !important;
+          }
+          .toolbar > .start > .toolbar-button svg,
+          .toolbar > .middle > .toolbar-button svg,
+          .toolbar > .middle > .dropdown > .toolbar-button svg,
+          .toolbar > .end > .toolbar-button svg,
+          .toolbar > .end > .dropdown > .toolbar-button svg {
+            transform: scale(0.82);
+          }
         }
-        `;
+        ` + IMAGE_LAYOUT_CSS;
       scope.addDom(style);
       (iframeDoc.head || iframeDoc.documentElement).appendChild(style);
       const getFrameRect = () => {
@@ -622,13 +776,26 @@ export class EditorBridge implements EditorBridgeHandle {
         onClickNoteLink: event => this.onClickNoteLink?.(event),
         onFocusPane: () => this.onFocusPane?.(),
       });
-      this.stagedHighlight = createStagedHighlightController(iframeWin, iframeDoc, scope);
-      attachImageNodeInteraction({
-        iframeWin, scope, getFrameRect,
+      this.stagedHighlight = createStagedHighlightController(
+        iframeWin,
+        iframeDoc,
+        scope,
+        editor?.ownerDocument?.defaultView
+      );
+      const editorReadOnly = () => {
+        const current = editor.getCurrentInstance?.();
+        return editor !== this.editor || this.readOnly || !this.item?.isEditable?.() ||
+          current?._iframeWindow?.document !== iframeDoc || current._destroyed || current._readOnly ||
+          (current._item?.id != null && current._item.id !== this.item.id);
+      };
+      const imageOptions = {
+        iframeWin, scope,
         getInstance: () => editor.getCurrentInstance?.(),
         getNote: () => this.item,
-        isReadOnly: () => !this.onEditImage || this.readOnly || !this.item?.isEditable?.() ||
-          editor !== this.editor || editor.getCurrentInstance?.()?._iframeWindow?.document !== iframeDoc,
+      };
+      const { openEditForImage } = attachImageNodeInteraction({
+        ...imageOptions, getFrameRect,
+        isReadOnly: () => !this.onEditImage || editorReadOnly(),
         onWarn: message => iframeWin.alert(message),
         onRequestEdit: (target, bytes, mime, rect) => {
           const noteKey = this.getActiveNoteStableKey();
@@ -638,15 +805,14 @@ export class EditorBridge implements EditorBridgeHandle {
           this.onEditImage({ token, noteKey, bytes, mime }, rect);
         },
       });
-      const codeReadOnly = () => {
-        const current = editor.getCurrentInstance?.();
-        return this.readOnly || !this.item?.isEditable?.() || current?._iframeWindow?.document !== iframeDoc ||
-          current._destroyed || current._readOnly || (current._item?.id != null && current._item.id !== this.item.id);
-      };
+      attachImageLayoutController({
+        ...imageOptions, iframeDoc, isReadOnly: editorReadOnly,
+        onRequestEditImage: this.onEditImage ? openEditForImage : undefined,
+      });
       attachCodeNodeInteraction({
         iframeWin, iframeDoc, scope, getFrameRect,
         getNoteKey: () => this.getActiveNoteStableKey(),
-        isReadOnly: () => !this.onEditCodeBlock || codeReadOnly(),
+        isReadOnly: () => !this.onEditCodeBlock || editorReadOnly(),
         onRequestEdit: (element, code, language, rect) => {
           const noteKey = this.getActiveNoteStableKey();
           const root = iframeDoc.querySelector<HTMLElement>(".ProseMirror");
@@ -697,7 +863,7 @@ export class EditorBridge implements EditorBridgeHandle {
           const e = ev as KeyboardEvent;
           if (e.repeat || e.metaKey) return;
           const key = e.key.toLowerCase();
-          if (key === "k" && !e.isComposing && this.onOpenCodePalette && !codeReadOnly() &&
+          if (key === "k" && !e.isComposing && this.onOpenCodePalette && !editorReadOnly() &&
               ((e.ctrlKey && e.shiftKey && !e.altKey) || (e.altKey && !e.ctrlKey && !e.shiftKey))) {
             e.preventDefault();
             e.stopPropagation();
@@ -741,7 +907,7 @@ export class EditorBridge implements EditorBridgeHandle {
               const x = frame?.left ?? 0;
               const y = frame?.top ?? 0;
               const open = isCode ? this.onOpenCodePalette : onOpenMathPalette;
-              if (isCode && codeReadOnly()) return;
+              if (isCode && editorReadOnly()) return;
               open?.({
                 left: x + rect.left, right: x + rect.right,
                 top: y + rect.top, bottom: y + rect.bottom,
@@ -814,7 +980,7 @@ export class EditorBridge implements EditorBridgeHandle {
               if (!button && onOpenMathPalette) button = createButton(false);
               if (button) button.hidden = false;
               if (middle) {
-                if (!codeButton && this.onOpenCodePalette && !codeReadOnly()) codeButton = createButton(true);
+                if (!codeButton && this.onOpenCodePalette && !editorReadOnly()) codeButton = createButton(true);
                 const children = Array.from(middle.children).filter(el =>
                   el !== button && el !== codeButton && isVisible(el as HTMLElement));
                 let anchor = children.length >= 2 ? children.at(-1) : undefined;
@@ -903,6 +1069,8 @@ export class EditorBridge implements EditorBridgeHandle {
   }
 
   unmount() {
+    this.lastMountOptions = undefined;
+    this.recoveryAttempt = 0;
     this.resetMount();
     this.onClickNoteLink = undefined;
     this.onFocusPane = undefined;

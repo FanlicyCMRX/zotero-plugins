@@ -1,6 +1,11 @@
-import type { ImageScene, ImageSceneObject, ImageShapeKind, ImageShapeObject } from "../types";
+import type { ImageObjectStyle, ImageScene, ImageSceneObject, ImageShapeKind, ImageShapeObject, ImageTextObject } from "../types";
 import { rasterizeFormula, type RenderedFormula } from "./formula";
 import { writePngScene } from "./pngScene";
+
+export const TEXT_FONT_FAMILY = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+export const TEXT_LINE_HEIGHT = 1.35;
+export const TEXT_PAD_X = 6;
+export const TEXT_PAD_Y = 4;
 
 type Point = { x: number; y: number };
 type Box = Point & { w: number; h: number };
@@ -12,7 +17,14 @@ export interface AlignmentGuide { axis: "x" | "y"; pos: number; from: number; to
 export function createEmptyScene(width: number, height: number, originalMime: string): ImageScene {
   return { version: 1, width, height, originalMime, objects: [] };
 }
-export function cloneScene(scene: ImageScene): ImageScene { return JSON.parse(JSON.stringify(scene)); }
+export function cloneObject<T extends ImageSceneObject>(obj: T): T {
+  const copy = { ...obj, style: { ...obj.style } };
+  if (copy.kind === "shape" && copy.points) copy.points = copy.points.map(p => ({ x: p.x, y: p.y }));
+  return copy;
+}
+export function cloneScene(scene: ImageScene): ImageScene {
+  return { ...scene, objects: scene.objects.map(cloneObject) };
+}
 let sequence = 0;
 export function createObjectId(): string { return "obj-" + Date.now().toString(36) + "-" + ++sequence; }
 export function isPointShape(shape: ImageShapeKind): boolean {
@@ -141,14 +153,25 @@ export function getHandleCursor(handle: ResizeHandle | null, rotation = 0): stri
   return ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"][Math.round(degrees / 45) % 4];
 }
 
+export function constrainAxisMove(dx: number, dy: number): { dx: number; dy: number; axis: "x" | "y" } {
+  return Math.abs(dx) >= Math.abs(dy) ? { dx, dy: 0, axis: "x" } : { dx: 0, dy, axis: "y" };
+}
+
+export function snapLineEndpointAngle(start: Point, end: Point, stepRad = Math.PI / 12): Point {
+  const dx = end.x - start.x, dy = end.y - start.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return { ...end };
+  const angle = Math.round(Math.atan2(dy, dx) / stepRad) * stepRad;
+  return { x: start.x + Math.cos(angle) * len, y: start.y + Math.sin(angle) * len };
+}
+
 export function moveObject(obj: ImageSceneObject, dx: number, dy: number): void {
   obj.x += dx; obj.y += dy;
   if (obj.kind === "shape") for (const p of obj.points ?? []) { p.x += dx; p.y += dy; }
 }
 
 export function resizeObjectByHandle(startObj: ImageSceneObject, handle: ResizeHandle, scenePt: Point, keepAspect: boolean): ImageSceneObject {
-  const obj = { ...startObj, style: { ...startObj.style } };
-  if (obj.kind === "shape" && obj.points) obj.points = obj.points.map(p => ({ ...p }));
+  const obj = cloneObject(startObj);
   const b = getObjectBounds(obj), c = center(b);
   if (handle === "rotate") {
     const angle = Math.atan2(scenePt.y - c.y, scenePt.x - c.x) + Math.PI / 2;
@@ -227,11 +250,12 @@ function snapTargets(scene: ImageScene, id: string, scale: number, thresholdPx: 
   return { offset, guides };
 }
 
-export function computeMoveSnap(scene: ImageScene, movingObj: ImageSceneObject, scale: number, thresholdPx = 6):
-    { dx: number; dy: number; guides: AlignmentGuide[] } {
+export function computeMoveSnap(scene: ImageScene, movingObj: ImageSceneObject, scale: number, thresholdPx = 6,
+    opts?: { lockAxis?: "x" | "y" }): { dx: number; dy: number; guides: AlignmentGuide[] } {
   const snap = snapTargets(scene, movingObj.id, scale, thresholdPx);
   const b = getObjectBounds(movingObj), values = anchors(b);
-  const dx = snap.offset("x", values.x), dy = snap.offset("y", values.y);
+  const dx = opts?.lockAxis === "y" ? 0 : snap.offset("x", values.x);
+  const dy = opts?.lockAxis === "x" ? 0 : snap.offset("y", values.y);
   b.x += dx;
   b.y += dy;
   return { dx, dy, guides: snap.guides(b, anchors(b)) };
@@ -390,25 +414,81 @@ function drawBox(ctx: Context, obj: ImageSceneObject) {
   if (style.strokeWidth > 0) ctx.stroke();
 }
 
-function drawText(ctx: Context, text: string, w: number, size: number) {
-  let y = 2;
-  for (const paragraph of text.split(/\r?\n/)) {
-    let line = "";
-    const flush = () => { ctx.fillText(line, 3, y); line = ""; y += size * 1.25; };
-    for (const word of paragraph.split(/(\s+)/)) {
-      if (line) {
-        if (ctx.measureText(line + word).width <= w - 6) { line += word; continue; }
-        flush();
-      }
-      if (!line && !word.trim()) continue;
-      if (ctx.measureText(word).width <= w - 6) { line = word; continue; }
-      for (const ch of word) {
-        if (line && ctx.measureText(line + ch).width > w - 6) flush();
-        line += ch;
-      }
-    }
-    flush();
+export function buildCanvasFont(style: ImageObjectStyle, fallbackSize = 22): string {
+  return `${style.italic ? "italic " : ""}${style.bold ? "bold " : ""}${style.fontSize ?? fallbackSize}px ${TEXT_FONT_FAMILY}`;
+}
+
+const textBreaks = /(\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/u;
+
+export function measureTextBox(
+  ctx: CanvasRenderingContext2D | null,
+  text: string,
+  style: ImageObjectStyle,
+  opts?: { maxWidth?: number; minWidth?: number; autoWidth?: boolean },
+): { lines: string[]; width: number; height: number } {
+  const size = style.fontSize ?? 22, lineHeight = size * TEXT_LINE_HEIGHT;
+  const minWidth = opts?.minWidth ?? Math.max(48, size * 2);
+  if (ctx) ctx.font = buildCanvasFont(style, 22);
+  function measure(s: string) {
+    if (ctx && typeof ctx.measureText === "function") return ctx.measureText(s).width;
+    let width = 0;
+    for (const ch of s) width += ch.charCodeAt(0) > 255 ? size : size * 0.56;
+    return width;
   }
+
+  const paragraphs = text.split(/\r?\n/);
+  let lines: string[];
+  let width: number;
+  if (opts?.autoWidth || opts?.maxWidth === undefined) {
+    lines = paragraphs;
+    let maxLineW = 0;
+    for (const line of lines) maxLineW = Math.max(maxLineW, measure(line));
+    width = Math.max(minWidth, Math.ceil(maxLineW) + TEXT_PAD_X * 2);
+  } else {
+    lines = [];
+    width = Math.max(minWidth, Math.ceil(opts.maxWidth));
+    const innerWidth = Math.max(size, opts.maxWidth - TEXT_PAD_X * 2);
+    for (const paragraph of paragraphs) {
+      let line = "", space = "";
+      // Keep spaces between words, but drop them at a soft line break.
+      for (const word of paragraph.split(textBreaks)) {
+        if (!word) continue;
+        if (!word.trim()) { space = word; continue; }
+        const candidate = line + space + word;
+        space = "";
+        if (measure(candidate) <= innerWidth) {
+          line = candidate;
+          continue;
+        }
+        if (line) lines.push(line);
+        if (candidate !== word && measure(word) <= innerWidth) {
+          line = word;
+          continue;
+        }
+        line = "";
+        for (const ch of word) {
+          if (line && measure(line + ch) > innerWidth) {
+            lines.push(line);
+            line = "";
+          }
+          line += ch;
+        }
+      }
+      lines.push(line);
+    }
+  }
+  const height = Math.ceil(Math.max(1, lines.length) * lineHeight + TEXT_PAD_Y * 2);
+  return { lines, width, height };
+}
+
+function drawText(ctx: Context, obj: ImageTextObject) {
+  const s = obj.style, size = s.fontSize ?? 22;
+  const { lines } = measureTextBox(ctx, obj.text, s, { maxWidth: obj.w, autoWidth: false });
+  const align = s.textAlign ?? "left";
+  const x = align === "center" ? obj.w / 2 : align === "right" ? obj.w - TEXT_PAD_X : TEXT_PAD_X;
+  ctx.textAlign = align;
+  ctx.textBaseline = "top";
+  lines.forEach((line, i) => ctx.fillText(line, x, TEXT_PAD_Y + i * (size * TEXT_LINE_HEIGHT)));
 }
 
 function cachedFormula(cache: Map<string, RenderedFormula>, latex: string, size: number, color: string) {
@@ -457,12 +537,13 @@ export function renderSceneObjects(ctx: Context, objects: ImageSceneObject[], fo
           ctx.imageSmoothingQuality = "high";
           ctx.drawImage(formula.canvas, (w-fw)/2, (h-fh)/2, fw, fh);
         } else {
-          const fontSize = obj.kind === "formula" ? Math.min(size, h * 0.85) : size;
-          ctx.font = (s.italic ? "italic " : "") + (s.bold ? "bold " : "") + fontSize + "px sans-serif";
           ctx.fillStyle = color;
-          ctx.textBaseline = "top";
-          if (obj.kind === "formula") ctx.fillText(obj.latex, 0, (h - fontSize) / 2, w);
-          else drawText(ctx, obj.text, w, size);
+          if (obj.kind === "formula") {
+            const fontSize = Math.min(size, h * 0.85);
+            ctx.font = (s.italic ? "italic " : "") + (s.bold ? "bold " : "") + fontSize + "px sans-serif";
+            ctx.textBaseline = "top";
+            ctx.fillText(obj.latex, 0, (h - fontSize) / 2, w);
+          } else drawText(ctx, obj);
         }
       }
     }
@@ -473,9 +554,6 @@ export function renderSceneObjects(ctx: Context, objects: ImageSceneObject[], fo
 export function renderSelectionOverlay(ctx: Context, obj: ImageSceneObject, view: SceneViewTransform): void {
   const positions = handles(obj, view);
   ctx.save();
-  ctx.strokeStyle = "#007aff";
-  ctx.fillStyle = "white";
-  ctx.lineWidth = 1.5;
   ctx.setLineDash([]);
   if (positions.has("rotate")) {
     ctx.beginPath();
@@ -486,12 +564,19 @@ export function renderSelectionOverlay(ctx: Context, obj: ImageSceneObject, view
     ctx.closePath();
     const n = positions.get("n")!, r = positions.get("rotate")!;
     ctx.moveTo(n.x, n.y); ctx.lineTo(r.x, r.y);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.strokeStyle = "#27272a";
+    ctx.lineWidth = 1.25;
     ctx.stroke();
   }
+  ctx.fillStyle = "#ffffff";
+  ctx.strokeStyle = "#27272a";
+  ctx.lineWidth = 1.5;
   for (const [name, p] of positions) {
     ctx.beginPath();
-    if (name === "rotate" || name.startsWith("p")) ctx.arc(p.x, p.y, 4, 0, Math.PI*2);
-    else ctx.rect(p.x - 4, p.y - 4, 8, 8);
+    ctx.arc(p.x, p.y, name === "rotate" ? 4.5 : 4, 0, Math.PI*2);
     ctx.fill(); ctx.stroke();
   }
   ctx.restore();
