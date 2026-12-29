@@ -6,6 +6,40 @@
 export const PLUGIN_ID = "zotero-side-notes@fanlicycmrx.github.io";
 export const PREF_BRANCH = "extensions.zotero-side-notes.";
 
+export type FormulaOcrProvider = "openai" | "simpletex" | "pix2text";
+
+export interface SideNotesPrefs {
+  width: number;
+  collapsed: boolean;
+  bindings: string;
+  expandedFolder: string;
+  folderListHeight: number;
+  floating: boolean;
+  floatX: number;
+  floatY: number;
+  floatWidth: number;
+  floatHeight: number;
+  alwaysOnTop: boolean;
+  snapToDock: boolean;
+  mathDisplayDefault: boolean;
+  formulaOcrProvider: FormulaOcrProvider;
+  formulaOcrProfiles: string;
+  formulaOcrEndpoint: string;
+  formulaOcrApiKey: string;
+  formulaOcrModel: string;
+  formulaOcrPix2TextAutoStart: boolean;
+  formulaOcrPix2TextPath: string;
+  enableWordMathCopy: boolean;
+  enableNoteToAiSync: boolean;
+  enableAiCapture: boolean;
+  enableNoteLinkPopover: boolean;
+  splitRatio: number;
+  codeDefaultLang: string;
+  enableCodeAutocomplete: boolean;
+  customCodeGrammars: string;
+  codeLangMap: string;
+}
+
 /** Stable cross-session key: `${libraryID}:${itemKey}` */
 export type StableItemKey = string;
 
